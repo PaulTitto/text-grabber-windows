@@ -1,68 +1,66 @@
 # Text Grabber
 
-A clean, modern Windows desktop application for extracting text trapped inside images, videos, PDFs, and non-selectable UI elements — running **100% locally and offline** on your device using the built-in Windows OCR engine (`Windows.Media.Ocr.OcrEngine`).
+A minimalist, powerful Windows desktop application for extracting text from images, videos, PDFs, and non-selectable UI elements — using the built-in local Windows OCR engine (`Windows.Media.Ocr.OcrEngine`) with an **optional user-configured AI Assistant** for answering grabbed questions.
 
-- **No internet connection required**
-- **No cloud service**
-- **No per-use cost**
-- **Local & private** — screenshots and images are never saved permanently; temporary files are deleted immediately after OCR finishes.
+- **Local & offline OCR by default** — zero cloud dependency required for OCR
+- **Optional AI Q&A Assistant** — configure your own OpenAI-compatible **Base API URL**, **API Key**, and **Model** in Settings (`⚙`) to automatically answer grabbed questions (including multiple-choice options) or ask follow-up prompts
+- **Minimalist Light & Dark UI** — slim single-row command bar, collapsible preview & AI panes, and Windows 11 DWM titlebar sync
+- **Privacy-first** — screenshots/images are never saved permanently; API keys and history stay strictly local in `data/store.json` (git-ignored)
 
 ---
 
 ## Key Features
 
 ### 1. Capture Modes
-- **Grab Screen (`Ctrl + Alt + G`, `Ctrl + Shift + G`, `Ctrl + N`, or `Ctrl + G`)**: Capture any region on your screen using a drag-to-select overlay.
-- **Grab Frame (`Ctrl + Alt + F` or `Ctrl + Shift + F`)**: Floating always-on-top frame you can position over videos or app windows and click **Grab**, or toggle **`○ Watch (1.5s)`** to automatically capture and append new deduplicated lines live.
-- **Open File**: Open images (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, `.tiff`, `.gif`) or `.pdf` documents (with page navigation, single-page OCR, or **OCR All Pages**).
-- **Paste (`Ctrl + V`)**: Run OCR directly on an image from the clipboard.
-- **Preview Region Selection**: Drag a rectangle directly on the preview image to OCR a specific sub-region.
+- **Grab Screen (`Ctrl + Alt + G`, `Ctrl + Shift + G`, `Ctrl + N`, or `Ctrl + G`)**: Drag-to-select screen capture overlay. When triggered via hotkey while minimized to tray, stays hidden and copies straight to clipboard with a toast notification.
+- **Grab Frame (`Ctrl + Alt + F` or `Ctrl + Shift + F`)**: Floating always-on-top frame with manual **Grab** and **Live Watch (`○ Watch 1.5s`)** auto-append mode.
+- **Open File**: Supports images (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, `.tiff`, `.tif`, `.gif`) and `.pdf` documents (with page navigation and **OCR All**).
+- **Paste (`Ctrl + V`)**: Run OCR directly on a clipboard image.
+- **Preview Region Selection (`Ctrl + P`)**: Toggle the collapsible Source Preview pane to drag-OCR sub-regions or apply **Invert** / **High Contrast** enhancement.
 
-### 2. Output Modes
-- **Standard**: Normal multi-line text extraction.
+### 2. Optional AI Assistant & Question Detection (`✦ AI`)
+- **Automatic Question Detection**: Detects questions (English & Indonesian) and multiple-choice options (`A/B/C/D`), surfacing a 1-click **`✦ Answer Question`** smart action or automatically answering when enabled.
+- **Docked AI Panel**: Clean formatted Markdown output, quick action buttons (**Answer**, **Explain**, **Summarize**, **Translate**), **`Copy Answer`**, **`← Editor`**, **`+ Append`**, and a **Follow-up** prompt input.
+- **Bring Your Own API (`⚙ Settings` / `Ctrl + ,`)**:
+  - Works with any OpenAI-compatible `/chat/completions` endpoint.
+  - Built-in provider presets: **OpenAI**, **Gemini (OpenAI-compat)**, **Groq**, **OpenRouter**, **DeepSeek**, **Ollama (Local)**, and **Custom**.
+  - Set custom **Base API URL**, **API Key** (masked with Show/Hide), **Model** (with **`↻ Fetch`** model discovery), **Temperature**, and **System Prompt**.
+  - Built-in **`⚡ Test Connection`** verifier.
+  - When disabled or unconfigured, Text Grabber makes zero network requests.
+
+### 3. Output Modes
+- **Text (`Standard`)**: Clean multi-line extraction.
 - **1-Line**: Joins extracted text into a single clean line.
-- **Table**: Reconstructs word coordinates into a structured spreadsheet table.
-- **Words**: Opens an interactive word-select overlay over the captured image so you can click individual words, drag across specific words, or double-click a word to copy it immediately.
+- **Table**: Reconstructs OCR word bounding boxes into an editable spreadsheet grid.
+- **Words**: Interactive word-select overlay — click or drag specific words, or double-click a word to copy immediately.
 
-### 3. Editor, Smart Quick-Actions & Post-Grab Cleanup
-- **Smart Quick-Actions**: Automatically detects URLs, email addresses, phone numbers, and JSON in grabbed text and surfaces 1-click actions (`↗ Open URL`, `✉ Copy Email`, `☎ Copy Phone`, `{ } Format JSON`).
-- **Cleanup Drawer & Presets (`✦ Cleanup`)**: Built-in presets (*Clean PDF Paragraph*, *Single Clean Line*, *Extract Emails*, *Extract URLs*, *Extract Numbers*), custom saved presets (`+ Save Preset`), *Trim Spaces*, *No Blank Lines*, *Unwrap Lines*, *ASCII Only*, *Deduplicate*, *Sort A-Z*, *UPPER / lower / Title Case*, and *Find & Replace* (with Regex support).
-- **Auto-Copy**: Automatically copies extracted text to the clipboard after every grab.
-- Save results to `.txt` or store reusable **Snippets**.
+### 4. Editor, Smart Quick-Actions & Cleanup Tools
+- **Smart Action Strip**: Auto-detects questions, URLs, emails, phone numbers, and JSON (`✦ Answer`, `↗ Open URL`, `✉ Copy Email`, `☎ Copy Phone`, `{ } Format JSON`).
+- **Collapsible Tools Drawer (`Tools ▾`)**: Built-in & custom presets (*Clean PDF Paragraph*, *Single Clean Line*, *Extract Emails/URLs/Numbers/UUIDs/IPv4/Timestamps*, *Filter Error Lines*), cleanup checkboxes, quick transforms (`1-Line`, `Unwrap`, `Dedup`, `Sort`, `UPPER`, `lower`), and Regex Find & Replace.
 
-### 4. System Tray & Silent Background Mode
-- Closing the main window minimizes **Text Grabber** to the Windows System Tray.
-- Enable **Silent Mode** (`Silent: On` in the header or tray menu) to copy grabs directly to the clipboard with a Windows toast notification without popping open the main window.
+### 5. Table Editor & Data Engineer Exports
+- Inline double-click cell editing, `+ Row`, `+ Col`, `Del Row`, **Copy TSV**, and **Export CSV**.
+- One-click Data Engineer exports: **SQL CTE**, **`CREATE TABLE` DDL** (with inferred types), **Pandas**, **Polars**, **JSON Records**, and **Markdown Table**.
+- Editor quick tools: **`SQL IN`** (deduplicated SQL `IN (...)` list) and **`→ Table`** (auto-parses JSON/NDJSON/delimited/terminal tables).
 
-### 5. Spreadsheet / Table Editor & Data Engineer Tools
-- Double-click any cell to edit inline, or add/remove rows and columns (`+ Row`, `+ Col`, `Del Row`).
-- **Copy TSV** to paste directly into Excel or Google Sheets, or **Export CSV**.
-- **Data Engineer Exports**: Copy any table as a **SQL CTE** (`WITH grabbed_data AS (...)`), **`CREATE TABLE` DDL** (with inferred column types), **Pandas** (`pd.DataFrame`), **Polars** (`pl.DataFrame`), **JSON Records**, or **Markdown Table**.
-- **Editor → Data Tools**:
-  - **`SQL IN`**: Formats grabbed IDs/lines into a deduplicated SQL `IN (...)` list.
-  - **`→ Table`**: Parses JSON / NDJSON arrays or delimited/terminal-aligned output (`|`, CSV, TSV, `psql`/`duckdb`/`kubectl` tables) into the Table editor.
-  - **Log & Data Presets**: Built-in *Extract UUIDs*, *Extract IPv4*, *Extract Timestamps*, and *Filter Error Lines* presets.
-- **Image Enhancer**: Toggle **Invert (Dark UI)** and **High Contrast** on the Preview pane to boost OCR accuracy on dark terminals and low-contrast dashboards.
-
-### 6. History & Snippets
-- Recent grabs, saved snippets, and custom cleanup presets are stored locally in `data/store.json` (text only, never images) for fast reuse.
+### 6. History, Snippets & System Tray
+- Filterable **History & Snippets** tab persisted locally in `data/store.json`.
+- Closing the window minimizes to the Windows System Tray. Enable **Silent Mode** (`◔ Silent`) for background grab-to-clipboard + toast workflow.
 
 ---
 
-## Installation & Shortcuts
+## Keyboard Shortcuts
 
-Run [Install.bat](Install.bat) (or click **Shortcut** in the app) to install Desktop and Start Menu shortcuts with the app icon:
-
-- **`Ctrl + Alt + T`** — Launch **Text Grabber** from anywhere in Windows (via Desktop / Start Menu shortcut).
-- **`Ctrl + Alt + G`** (or `Ctrl + Shift + G` if available) — **Grab Screen** globally in any app (even when minimized to System Tray).
-- **`Ctrl + Alt + F`** (or `Ctrl + Shift + F` if available) — **Grab Frame** globally in any app.
-- **`Ctrl + N` / `Ctrl + G`** — **New Grab Screen** (when the app window is focused).
-- **`Ctrl + V`** — **Paste & OCR** an image from the clipboard.
-
-### Direct Launchers & Standalone `.exe`
-- [TextGrabber.bat](TextGrabber.bat) — Launches the app without a console window.
-- [GrabScreen.bat](GrabScreen.bat) — Launches the app and immediately opens the **Grab Screen** overlay (`--grab`).
-- [build_exe.bat](build_exe.bat) — Builds a standalone `dist\TextGrabber.exe` using PyInstaller.
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl + Alt + T` | Launch Text Grabber from anywhere (after running `Install.bat`) |
+| `Ctrl + Alt + G` | Global Grab Screen (works from any app / tray) |
+| `Ctrl + Alt + F` | Global Grab Frame |
+| `Ctrl + N` / `Ctrl + G` | Grab Screen (when app focused) |
+| `Ctrl + Shift + A` | Ask AI on current editor text |
+| `Ctrl + P` | Toggle Source Preview pane |
+| `Ctrl + V` | Paste clipboard image & OCR |
+| `Ctrl + ,` | Open Settings |
 
 ---
 
@@ -70,14 +68,13 @@ Run [Install.bat](Install.bat) (or click **Shortcut** in the app) to install Des
 
 | File | Description |
 | --- | --- |
-| `ocr_engine.cs` / `ocr_engine.exe` | Native C# helper calling local `Windows.Media.Ocr.OcrEngine` and outputting JSON with text and word bounding boxes. |
-| `text_grabber_core.py` | Core module for local OCR, post-grab cleanup, presets, smart action detection, table reconstruction (`ocr_to_table`, TSV/CSV), PDF rendering via PyMuPDF (`fitz`), and local storage (`LocalStore`). |
-| `text_grabber_app.py` | Windows desktop UI (Tkinter, DPI-aware, clean light theme, interactive word selector, live watch). |
-| `win_tray.py` | Native Windows System Tray icon and toast notifications via Win32 `ctypes`. |
+| `ocr_engine.cs` / `ocr_engine.exe` | Native C# helper calling local `Windows.Media.Ocr.OcrEngine` and outputting JSON with text and word coordinates. |
+| `text_grabber_core.py` | Core module: local OCR, cleanup, presets, smart action & question detection, OpenAI-compatible AI client, table reconstruction/exports, PDF rendering (`fitz`), and local storage (`LocalStore`). |
+| `text_grabber_app.py` | Minimalist Light/Dark Windows desktop UI (Tkinter, DPI-aware, docked AI panel, Settings modal, interactive word selector, Live Watch). |
+| `win_tray.py` | Native Windows System Tray icon and toast notifications via pure Win32 `ctypes`. |
 | `TextGrabber.bat` / `GrabScreen.bat` | Windowless launchers (`pythonw.exe`). |
 | `Install_Shortcut.ps1` / `Install.bat` | Desktop & Start Menu shortcut installer (`Ctrl + Alt + T`). |
-| `build_exe.bat` | PyInstaller script to bundle a standalone `TextGrabber.exe`. |
-| `app_icon.ico` | Windows application icon. |
+| `build_exe.bat` | PyInstaller script to bundle a standalone `dist\TextGrabber.exe`. |
 | `test_text_grabber.py` | Automated test suite (`unittest`). |
 
 ---

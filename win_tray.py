@@ -40,7 +40,12 @@ ID_FRAME = 1003
 ID_SILENT = 1004
 ID_EXIT = 1005
 
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_long, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+_user32 = ctypes.windll.user32
+_user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_user32.DefWindowProcW.restype = LRESULT
 
 
 class WNDCLASSW(ctypes.Structure):
@@ -205,4 +210,4 @@ class WinTrayIcon:
         if msg == WM_DESTROY:
             ctypes.windll.user32.PostQuitMessage(0)
             return 0
-        return ctypes.windll.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)

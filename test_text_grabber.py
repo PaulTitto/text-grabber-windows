@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import http.server
+import json
 import os
 import tempfile
+import threading
 import unittest
 
 import fitz
@@ -15,14 +18,21 @@ from text_grabber_core import (
     LocalStore,
     PdfDocument,
     apply_preset,
+    ask_ai,
     clean_text,
     deduplicate_lines,
+    detect_question,
     detect_smart_actions,
     enhance_image_for_ocr,
     extract_new_lines,
+    fetch_ai_models,
     find_replace,
+    is_ai_configured,
+    is_local_base_url,
     json_to_table,
     list_ocr_languages,
+    normalize_chat_completions_url,
+    normalize_models_url,
     ocr_to_table,
     parse_text_to_table,
     run_ocr,
@@ -35,6 +45,7 @@ from text_grabber_core import (
     table_to_polars_code,
     table_to_sql_cte,
     table_to_tsv,
+    test_ai_connection,
     text_to_sql_in,
     transform_case,
 )
@@ -149,6 +160,8 @@ class TestTextGrabber(unittest.TestCase):
 
         self.assertTrue(hasattr(text_grabber_app, "TextGrabberApp"))
         self.assertTrue(hasattr(text_grabber_app, "WordSelectOverlay"))
+        self.assertTrue(hasattr(text_grabber_app, "SettingsDialog"))
+        self.assertTrue(hasattr(text_grabber_app, "THEMES"))
         self.assertTrue(hasattr(win_tray, "WinTrayIcon"))
 
     def test_smart_actions_and_presets(self) -> None:
@@ -228,6 +241,138 @@ class TestTextGrabber(unittest.TestCase):
         dark_img = _make_text_image([(20, 20, "Dark")], size=(200, 80))
         enhanced = enhance_image_for_ocr(dark_img, invert=True, high_contrast=True)
         self.assertEqual(enhanced.size, (200, 80))
+
+    def test_question_detection(self) -> None:
+        mcq = (
+            "Which SQL clause filters aggregated groups?\n"
+            "A. WHERE\n"
+            "B. HAVING\n"
+            "C. ORDER BY\n"
+            "D. LIMIT"
+        )
+        res_mcq = detect_question(mcq)
+        self.assertTrue(res_mcq["is_question"])
+        self.assertTrue(res_mcq["has_choices"])
+        self.assertEqual(len(res_mcq["choices"]), 4)
+        self.assertEqual(res_mcq["confidence"], "high")
+
+        indo_q = "Apakah perbedaan antara INNER JOIN dan LEFT JOIN pada SQL?"
+        res_indo = detect_question(indo_q)
+        self.assertTrue(res_indo["is_question"])
+        self.assertFalse(res_indo["has_choices"])
+
+        # URL with query params should NOT be misclassified as a question
+        url_only = "https://api.example.com/v1/items?page=2&limit=50"
+        self.assertFalse(detect_question(url_only)["is_question"])
+
+        # Plain log line should NOT be misclassified as a question
+        log_line = "2026-12-05T07:00:00Z INFO Pipeline finished successfully in 4.2s"
+        self.assertFalse(detect_question(log_line)["is_question"])
+
+    def test_ai_url_normalization_and_settings_store(self) -> None:
+        self.assertEqual(
+            normalize_chat_completions_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_models_url("http://localhost:11434/v1/chat/completions"),
+            "http://localhost:11434/v1/models",
+        )
+        self.assertTrue(is_local_base_url("http://localhost:11434/v1"))
+        self.assertFalse(is_local_base_url("https://api.openai.com/v1"))
+
+        self.assertFalse(is_ai_configured({"ai_enabled": True, "ai_base_url": "https://api.openai.com/v1", "ai_model": "gpt-4o-mini", "ai_api_key": ""}))
+        self.assertTrue(is_ai_configured({"ai_enabled": True, "ai_base_url": "http://localhost:11434/v1", "ai_model": "llama3.2", "ai_api_key": ""}))
+        self.assertTrue(is_ai_configured({"ai_enabled": True, "ai_base_url": "https://api.openai.com/v1", "ai_model": "gpt-4o-mini", "ai_api_key": "sk-test"}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "store.json")
+            s1 = LocalStore(path=path)
+            s1.update_settings({"ai_enabled": True, "ai_base_url": "https://custom.api/v1", "ai_api_key": "sk-123", "theme": "dark"})
+
+            s2 = LocalStore(path=path)
+            self.assertTrue(s2.settings["ai_enabled"])
+            self.assertEqual(s2.settings["ai_base_url"], "https://custom.api/v1")
+            self.assertEqual(s2.settings["ai_api_key"], "sk-123")
+            self.assertEqual(s2.settings["theme"], "dark")
+
+    def test_ai_client_against_mock_openai_server(self) -> None:
+        captured: dict[str, object] = {}
+
+        class MockAIHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"data": [{"id": "model-b"}, {"id": "model-a"}]}).encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                captured["auth"] = self.headers.get("Authorization")
+                captured["body"] = json.loads(raw)
+                if self.headers.get("Authorization") != "Bearer sk-valid":
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": {"message": "Bad key"}}).encode("utf-8"))
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                reply = {
+                    "model": "model-a",
+                    "choices": [{"message": {"content": "**B. HAVING** filters grouped rows after GROUP BY."}}],
+                    "usage": {"total_tokens": 24},
+                }
+                self.wfile.write(json.dumps(reply).encode("utf-8"))
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}/v1"
+            models = fetch_ai_models(base_url, "sk-valid")
+            self.assertEqual(models, ["model-a", "model-b"])
+
+            cfg = {
+                "ai_enabled": True,
+                "ai_base_url": base_url,
+                "ai_api_key": "sk-valid",
+                "ai_model": "model-a",
+                "ai_temperature": 0.1,
+            }
+            res = ask_ai("Which SQL clause filters groups?\nA. WHERE\nB. HAVING", cfg)
+            self.assertIn("HAVING", res["answer"])
+            self.assertEqual(res["model"], "model-a")
+            self.assertEqual(captured["auth"], "Bearer sk-valid")
+
+            ok, msg = test_ai_connection(cfg)
+            self.assertTrue(ok)
+            self.assertIn("Connected", msg)
+
+            bad_ok, bad_msg = test_ai_connection({**cfg, "ai_api_key": "sk-wrong"})
+            self.assertFalse(bad_ok)
+            self.assertIn("401", bad_msg)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

@@ -11,6 +11,9 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -583,6 +586,91 @@ _URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"(?:\+?\d[\d\s\-\(\)]{7,}\d)")
 
+_CHOICE_LINE_RE = re.compile(r"^\s*(?:[\(\[]?([A-Ea-e])[\)\]\.:])\s+(\S.*)$")
+_INLINE_CHOICES_RE = re.compile(r"(?:^|\s)([A-Ea-e])[\.\)]\s+\S+.*?(?:\s)([B-Eb-e])[\.\)]\s+\S+")
+_QUESTION_STARTERS_RE = re.compile(
+    r"(?:^|\n|\.\s+)(?:"
+    r"what|which|who|whom|whose|where|when|why|how|"
+    r"apa|apakah|siapa|dimana|di mana|kapan|mengapa|kenapa|bagaimana|berapa|berapakah|manakah"
+    r")\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_PROMPT_RE = re.compile(
+    r"\b(?:"
+    r"which of the following|choose the|select the|true or false|fill in the blank|"
+    r"solve for|calculate the|compute the|determine the|explain why|explain how|"
+    r"manakah yang|pilihlah|berapakah|apakah yang|benar atau salah|hitunglah|jelaskan|tentukan nilai"
+    r")\b",
+    re.IGNORECASE,
+)
+
+DEFAULT_AI_SYSTEM_PROMPT = (
+    "You are a concise, accurate assistant integrated into a desktop OCR tool. "
+    "When given text containing a question or multiple-choice options, "
+    "state the correct answer clearly on the first line, followed by a brief, clear explanation. "
+    "If the text is code, an error, or a technical excerpt, explain or help directly. "
+    "Always reply in the same language as the input text unless asked otherwise."
+)
+
+AI_PROVIDER_PRESETS: list[dict[str, Any]] = [
+    {
+        "name": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-4o-mini",
+        "requires_key": True,
+    },
+    {
+        "name": "Gemini (OpenAI-compat)",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "default_model": "gemini-2.5-flash",
+        "requires_key": True,
+    },
+    {
+        "name": "Groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "default_model": "llama-3.3-70b-versatile",
+        "requires_key": True,
+    },
+    {
+        "name": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "default_model": "openai/gpt-4o-mini",
+        "requires_key": True,
+    },
+    {
+        "name": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+        "default_model": "deepseek-chat",
+        "requires_key": True,
+    },
+    {
+        "name": "Ollama (Local)",
+        "base_url": "http://localhost:11434/v1",
+        "default_model": "llama3.2",
+        "requires_key": False,
+    },
+    {
+        "name": "Custom",
+        "base_url": "",
+        "default_model": "",
+        "requires_key": False,
+    },
+]
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "theme": "light",
+    "auto_copy": True,
+    "ocr_language": "",
+    "ai_enabled": False,
+    "ai_base_url": "https://api.openai.com/v1",
+    "ai_api_key": "",
+    "ai_model": "gpt-4o-mini",
+    "ai_auto_answer": True,
+    "ai_copy_answer": False,
+    "ai_temperature": 0.2,
+    "ai_system_prompt": DEFAULT_AI_SYSTEM_PROMPT,
+}
+
 DEFAULT_PRESETS: list[dict[str, Any]] = [
     {
         "name": "Clean PDF Paragraph",
@@ -669,8 +757,81 @@ DEFAULT_PRESETS: list[dict[str, Any]] = [
 ]
 
 
+def detect_question(text: str) -> dict[str, Any]:
+    """Detect whether grabbed text appears to be a question and/or has answer choices."""
+    stripped = (text or "").strip()
+    if len(stripped) < 4:
+        return {
+            "is_question": False,
+            "has_choices": False,
+            "choices": [],
+            "confidence": "low",
+            "reason": "",
+        }
+
+    # Remove URLs so query parameters like ?id=1 don't trigger false positives.
+    text_no_urls = _URL_RE.sub(" ", stripped)
+    lines = [ln.strip() for ln in text_no_urls.replace("\r\n", "\n").split("\n") if ln.strip()]
+
+    # Detect multiple-choice option lines (e.g. A. ..., B. ..., C. ..., D. ...)
+    choices: list[str] = []
+    choice_letters: list[str] = []
+    for ln in lines:
+        m = _CHOICE_LINE_RE.match(ln)
+        if m:
+            letter = m.group(1).upper()
+            if letter not in choice_letters:
+                choice_letters.append(letter)
+                choices.append(ln)
+
+    has_choices = len(choice_letters) >= 2 and ("A" in choice_letters and "B" in choice_letters)
+    if not has_choices and _INLINE_CHOICES_RE.search(text_no_urls) and "?" in text_no_urls:
+        has_choices = True
+
+    has_qmark = "?" in text_no_urls
+    has_starter = bool(_QUESTION_STARTERS_RE.search(text_no_urls))
+    has_explicit_prompt = bool(_EXPLICIT_PROMPT_RE.search(text_no_urls))
+    word_count = len(re.findall(r"[A-Za-z]{2,}", text_no_urls))
+
+    if has_choices and (has_qmark or has_starter or has_explicit_prompt or len(lines) >= 3):
+        return {
+            "is_question": True,
+            "has_choices": True,
+            "choices": choices,
+            "confidence": "high",
+            "reason": f"Multiple-choice question ({len(choices) or '2+'} options)",
+        }
+
+    if has_qmark and word_count >= 2:
+        conf = "high" if (has_starter or has_explicit_prompt) else "medium"
+        return {
+            "is_question": True,
+            "has_choices": has_choices,
+            "choices": choices,
+            "confidence": conf,
+            "reason": "Question mark detected",
+        }
+
+    if has_explicit_prompt and word_count >= 3:
+        return {
+            "is_question": True,
+            "has_choices": has_choices,
+            "choices": choices,
+            "confidence": "medium",
+            "reason": "Question prompt phrase detected",
+        }
+
+    return {
+        "is_question": False,
+        "has_choices": False,
+        "choices": [],
+        "confidence": "low",
+        "reason": "",
+    }
+
+
 def detect_smart_actions(text: str) -> dict[str, Any]:
-    """Detect actionable entities (URLs, emails, phones, JSON) in grabbed text."""
+    """Detect actionable entities (URLs, emails, phones, JSON, questions) in grabbed text."""
     stripped = text.strip()
     urls = list(dict.fromkeys(_URL_RE.findall(text)))
     emails = list(dict.fromkeys(_EMAIL_RE.findall(text)))
@@ -689,7 +850,234 @@ def detect_smart_actions(text: str) -> dict[str, Any]:
         "emails": emails,
         "phones": phones,
         "formatted_json": formatted_json,
+        "question": detect_question(text),
     }
+
+
+def is_local_base_url(base_url: str) -> bool:
+    """Return True if base_url points to localhost or a local loopback address."""
+    try:
+        host = (urllib.parse.urlparse(base_url.strip()).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+
+def normalize_chat_completions_url(base_url: str) -> str:
+    """Normalize an OpenAI-compatible Base API URL to its /chat/completions endpoint."""
+    url = (base_url or "").strip().rstrip("/")
+    if not url:
+        raise ValueError("AI Base API URL is empty. Configure it in Settings.")
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    if url.endswith("/chat/completions"):
+        return url
+    return url + "/chat/completions"
+
+
+def normalize_models_url(base_url: str) -> str:
+    """Normalize an OpenAI-compatible Base API URL to its /models listing endpoint."""
+    url = (base_url or "").strip().rstrip("/")
+    if not url:
+        raise ValueError("AI Base API URL is empty.")
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    if url.endswith("/chat/completions"):
+        url = url[: -len("/chat/completions")]
+    if url.endswith("/models"):
+        return url
+    return url + "/models"
+
+
+def is_ai_configured(settings: dict[str, Any]) -> bool:
+    """Return True if AI is enabled and has a valid Base URL, model, and key (or local URL)."""
+    if not settings.get("ai_enabled", False):
+        return False
+    base_url = str(settings.get("ai_base_url") or "").strip()
+    model = str(settings.get("ai_model") or "").strip()
+    api_key = str(settings.get("ai_api_key") or "").strip()
+    if not base_url or not model:
+        return False
+    if not api_key and not is_local_base_url(base_url):
+        return False
+    return True
+
+
+def _extract_ai_content(payload: dict[str, Any]) -> str:
+    """Extract assistant reply text from an OpenAI-compatible chat completion JSON payload."""
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0] or {}
+        message = first.get("message") or {}
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        if isinstance(content, list):
+            parts = [
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            ]
+            joined = "".join(parts).strip()
+            if joined:
+                return joined
+        # Fallback for reasoning-only or legacy text completions
+        for alt_key in ("reasoning_content", "text"):
+            alt = message.get(alt_key) or first.get(alt_key)
+            if isinstance(alt, str) and alt.strip():
+                return alt.strip()
+    if isinstance(payload.get("output_text"), str) and payload["output_text"].strip():
+        return payload["output_text"].strip()
+    raise RuntimeError("AI API returned an empty response.")
+
+
+def _parse_http_error(exc: urllib.error.HTTPError) -> str:
+    """Format a readable error message from an HTTP error response."""
+    code = exc.code
+    detail = ""
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+        if raw.strip():
+            try:
+                body = json.loads(raw)
+                err = body.get("error")
+                if isinstance(err, dict):
+                    detail = str(err.get("message") or err.get("code") or "")
+                elif isinstance(err, str):
+                    detail = err
+                elif isinstance(body.get("message"), str):
+                    detail = body["message"]
+            except json.JSONDecodeError:
+                detail = raw.strip()[:220]
+    except Exception:
+        pass
+
+    hints = {
+        401: "Invalid API Key (401 Unauthorized)",
+        403: "Access denied (403 Forbidden)",
+        404: "Endpoint or model not found (404)",
+        429: "Rate limit or quota exceeded (429)",
+    }
+    prefix = hints.get(code, f"HTTP {code}")
+    return f"{prefix}: {detail}" if detail else prefix
+
+
+def ask_ai(
+    prompt_text: str,
+    settings: dict[str, Any],
+    user_instruction: str = "",
+    timeout: int = 45,
+) -> dict[str, Any]:
+    """Send grabbed text (and optional instruction) to an OpenAI-compatible Chat Completions API.
+
+    Returns a dict with keys: answer, model, usage.
+    """
+    text = (prompt_text or "").strip()
+    if not text:
+        raise ValueError("No text provided to send to AI.")
+
+    base_url = str(settings.get("ai_base_url") or "").strip()
+    api_key = str(settings.get("ai_api_key") or "").strip()
+    model = str(settings.get("ai_model") or "").strip()
+    system_prompt = str(settings.get("ai_system_prompt") or DEFAULT_AI_SYSTEM_PROMPT).strip()
+    try:
+        temperature = float(settings.get("ai_temperature", 0.2))
+    except (TypeError, ValueError):
+        temperature = 0.2
+
+    endpoint = normalize_chat_completions_url(base_url)
+    if not model:
+        raise ValueError("AI Model is empty. Set a model name in Settings.")
+    if not api_key and not is_local_base_url(base_url):
+        raise ValueError("API Key is empty. Add your API Key in Settings (or use a local Ollama Base URL).")
+
+    if user_instruction.strip():
+        user_content = f"{user_instruction.strip()}\n\n---\n{text}"
+    else:
+        user_content = text
+
+    messages: list[dict[str, str]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_content})
+
+    body = json.dumps(
+        {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+    ).encode("utf-8")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "TextGrabber/2.0",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(_parse_http_error(exc)) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Connection failed: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise RuntimeError("AI request timed out.") from exc
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("AI API returned invalid JSON.") from exc
+
+    return {
+        "answer": _extract_ai_content(payload),
+        "model": str(payload.get("model") or model),
+        "usage": payload.get("usage") if isinstance(payload.get("usage"), dict) else {},
+    }
+
+
+def test_ai_connection(settings: dict[str, Any], timeout: int = 15) -> tuple[bool, str]:
+    """Verify AI Base URL, API Key, and Model with a tiny test prompt."""
+    try:
+        res = ask_ai(
+            "Reply with the single word OK.",
+            {**settings, "ai_system_prompt": "Reply with OK only."},
+            timeout=timeout,
+        )
+        return True, f"Connected ({res['model']})"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def fetch_ai_models(base_url: str, api_key: str = "", timeout: int = 12) -> list[str]:
+    """Fetch available model IDs from an OpenAI-compatible GET /models endpoint."""
+    endpoint = normalize_models_url(base_url)
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "TextGrabber/2.0",
+    }
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    req = urllib.request.Request(endpoint, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(_parse_http_error(exc)) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Connection failed: {exc.reason}") from exc
+
+    payload = json.loads(raw)
+    data = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(data, list):
+        return []
+    ids = [str(item["id"]) for item in data if isinstance(item, dict) and item.get("id")]
+    return sorted(dict.fromkeys(ids))
 
 
 def extract_new_lines(seen_lines: set[str], new_text: str) -> tuple[list[str], set[str]]:
@@ -728,7 +1116,7 @@ def apply_preset(text: str, preset: dict[str, Any]) -> str:
 
 
 class LocalStore:
-    """Persists grab history, reusable text snippets, and custom cleanup presets locally."""
+    """Persists grab history, snippets, cleanup presets, and app/AI settings locally."""
 
     def __init__(self, path: str = STORE_PATH, max_history: int = 50) -> None:
         self.path = path
@@ -736,6 +1124,7 @@ class LocalStore:
         self.history: list[dict[str, str]] = []
         self.snippets: list[dict[str, str]] = []
         self.presets: list[dict[str, Any]] = [dict(p) for p in DEFAULT_PRESETS]
+        self.settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
         self.load()
 
     def load(self) -> None:
@@ -749,9 +1138,15 @@ class LocalStore:
             saved_presets = data.get("presets")
             if isinstance(saved_presets, list) and saved_presets:
                 self.presets = saved_presets
+            saved_settings = data.get("settings")
+            if isinstance(saved_settings, dict):
+                merged = dict(DEFAULT_SETTINGS)
+                merged.update(saved_settings)
+                self.settings = merged
         except (OSError, json.JSONDecodeError):
             self.history = []
             self.snippets = []
+            self.settings = dict(DEFAULT_SETTINGS)
 
     def save(self) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -761,11 +1156,17 @@ class LocalStore:
                     "history": self.history[: self.max_history],
                     "snippets": self.snippets,
                     "presets": self.presets,
+                    "settings": self.settings,
                 },
                 f,
                 indent=2,
                 ensure_ascii=False,
             )
+
+    def update_settings(self, updates: dict[str, Any]) -> None:
+        """Merge updated settings keys and save locally."""
+        self.settings.update(updates)
+        self.save()
 
     def add_history(self, text: str, source: str, mode: str) -> None:
         if not text.strip():

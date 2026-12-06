@@ -1,10 +1,11 @@
-"""Text Grabber — Clean, Modern Local Offline Windows OCR Desktop App."""
+"""Text Grabber — Minimalist, Powerful Local OCR & Optional AI Assistant for Windows."""
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wintypes
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -16,17 +17,24 @@ from typing import Any
 from PIL import Image, ImageGrab, ImageTk
 
 from text_grabber_core import (
+    AI_PROVIDER_PRESETS,
+    DEFAULT_AI_SYSTEM_PROMPT,
     CleanupOptions,
     LocalStore,
     PdfDocument,
     apply_preset,
+    ask_ai,
     clean_text,
     deduplicate_lines,
+    detect_question,
     detect_smart_actions,
     enhance_image_for_ocr,
     extract_new_lines,
+    fetch_ai_models,
     find_replace,
     get_resource_path,
+    is_ai_configured,
+    is_local_base_url,
     json_to_table,
     list_ocr_languages,
     ocr_to_table,
@@ -41,6 +49,7 @@ from text_grabber_core import (
     table_to_polars_code,
     table_to_sql_cte,
     table_to_tsv,
+    test_ai_connection,
     text_to_sql_in,
     transform_case,
 )
@@ -73,32 +82,64 @@ HOTKEY_FRAME_ID = 102
 HOTKEY_GRAB_ALT_ID = 103
 HOTKEY_FRAME_ALT_ID = 104
 
-# 60-30-10 Calm Light Theme (WCAG AA compliant)
-BG_APP = "#F9FAFB"       # 60% Main background
-BG_CARD = "#FFFFFF"      # 30% Card & surface background
-BG_SUBTLE = "#F3F4F6"    # Subtle secondary surface
-BG_HOVER = "#E5E7EB"     # Hover state
-FG_PRIMARY = "#111827"   # Main headings & primary text
-FG_SECONDARY = "#4B5563" # Labels & body captions
-FG_MUTED = "#6B7280"     # Muted helper text
-ACCENT = "#2563EB"       # 10% Primary CTA & active indicators
-ACCENT_HOVER = "#1D4ED8"
-ACCENT_SOFT = "#EFF6FF"
-SUCCESS = "#059669"      # Calm emerald
-SUCCESS_SOFT = "#ECFDF5"
-BORDER = "#E5E7EB"       # 1px thin card border
-
 UI_FONT = "Segoe UI"
 MONO_FONT = "Consolas"
 
+THEMES: dict[str, dict[str, str]] = {
+    "light": {
+        "bg_app": "#FAFAFA",
+        "bg_surface": "#FFFFFF",
+        "bg_subtle": "#F4F4F5",
+        "bg_hover": "#E4E4E7",
+        "bg_input": "#FFFFFF",
+        "fg_primary": "#09090B",
+        "fg_secondary": "#52525B",
+        "fg_muted": "#71717A",
+        "accent": "#2563EB",
+        "accent_hover": "#1D4ED8",
+        "accent_soft": "#EFF6FF",
+        "ai": "#4F46E5",
+        "ai_hover": "#4338CA",
+        "ai_soft": "#EEF2FF",
+        "success": "#059669",
+        "success_soft": "#ECFDF5",
+        "danger": "#DC2626",
+        "danger_soft": "#FEF2F2",
+        "border": "#E4E4E7",
+        "code_bg": "#F4F4F5",
+    },
+    "dark": {
+        "bg_app": "#09090B",
+        "bg_surface": "#111114",
+        "bg_subtle": "#18181B",
+        "bg_hover": "#27272A",
+        "bg_input": "#18181B",
+        "fg_primary": "#FAFAFA",
+        "fg_secondary": "#A1A1AA",
+        "fg_muted": "#71717A",
+        "accent": "#3B82F6",
+        "accent_hover": "#2563EB",
+        "accent_soft": "#172554",
+        "ai": "#818CF8",
+        "ai_hover": "#6366F1",
+        "ai_soft": "#1E1B4B",
+        "success": "#34D399",
+        "success_soft": "#064E3B",
+        "danger": "#F87171",
+        "danger_soft": "#450A0A",
+        "border": "#27272A",
+        "code_bg": "#18181B",
+    },
+}
 
-def apply_windows_titlebar(window: tk.Wm) -> None:
-    """Enable Windows 11 light titlebar & rounded corners via DWM."""
+
+def apply_windows_titlebar(window: tk.Wm, dark: bool = False) -> None:
+    """Enable Windows 11 light/dark titlebar & rounded corners via DWM."""
     try:
         window.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
-        dark = ctypes.c_int(0)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        use_dark = ctypes.c_int(1 if dark else 0)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(use_dark), ctypes.sizeof(use_dark))
         corner = ctypes.c_int(2)  # DWMWCP_ROUND
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
     except Exception:
@@ -116,6 +157,58 @@ def get_virtual_screen_bounds() -> tuple[int, int, int, int]:
     )
 
 
+def render_markdown_to_text(widget: tk.Text, content: str) -> None:
+    """Render lightweight markdown (headings, bold, inline code, code blocks) into a tk.Text widget."""
+    widget.configure(state="normal")
+    widget.delete("1.0", "end")
+
+    lines = content.replace("\r\n", "\n").split("\n")
+    in_code = False
+    for idx, line in enumerate(lines):
+        if idx > 0:
+            widget.insert("end", "\n")
+
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+
+        if in_code:
+            widget.insert("end", "  " + line, ("code_block",))
+            continue
+
+        if stripped.startswith("### "):
+            widget.insert("end", stripped[4:], ("h2",))
+            continue
+        if stripped.startswith("## "):
+            widget.insert("end", stripped[3:], ("h1",))
+            continue
+        if stripped.startswith("# "):
+            widget.insert("end", stripped[2:], ("h1",))
+            continue
+
+        # Bullet normalization
+        display_line = line
+        if re.match(r"^\s*[-*]\s+", line):
+            display_line = re.sub(r"^(\s*)[-*]\s+", r"\1• ", line)
+
+        # Inline **bold** and `code`
+        pos = 0
+        for m in re.finditer(r"(\*\*[^*]+\*\*|`[^`]+`)", display_line):
+            if m.start() > pos:
+                widget.insert("end", display_line[pos : m.start()])
+            token = m.group(0)
+            if token.startswith("**") and token.endswith("**"):
+                widget.insert("end", token[2:-2], ("bold",))
+            elif token.startswith("`") and token.endswith("`"):
+                widget.insert("end", token[1:-1], ("inline_code",))
+            pos = m.end()
+        if pos < len(display_line):
+            widget.insert("end", display_line[pos:])
+
+    widget.configure(state="disabled")
+
+
 class RegionOverlay(tk.Toplevel):
     """Fullscreen dimmed overlay for dragging a screenshot capture rectangle."""
 
@@ -127,11 +220,13 @@ class RegionOverlay(tk.Toplevel):
         mode_label: str,
         on_capture: Any,
         on_cancel: Any,
+        palette: dict[str, str] | None = None,
     ) -> None:
         super().__init__(master)
         self.screenshot = screenshot
         self.on_capture = on_capture
         self.on_cancel = on_cancel
+        pal = palette or THEMES["light"]
 
         left, top, width, height = bounds
         self.overrideredirect(True)
@@ -142,20 +237,21 @@ class RegionOverlay(tk.Toplevel):
         self.canvas = tk.Canvas(self, width=width, height=height, highlightthickness=0, bg="black")
         self.canvas.pack(fill="both", expand=True)
 
-        dimmed = Image.blend(screenshot.convert("RGB"), Image.new("RGB", screenshot.size, (15, 23, 42)), alpha=0.45)
+        dimmed = Image.blend(screenshot.convert("RGB"), Image.new("RGB", screenshot.size, (9, 9, 11)), alpha=0.45)
         self._bg_photo = ImageTk.PhotoImage(dimmed)
         self.canvas.create_image(0, 0, anchor="nw", image=self._bg_photo)
 
-        self.canvas.create_rectangle(24, 24, 396, 60, fill=BG_CARD, outline=BORDER, width=1)
+        self.canvas.create_rectangle(24, 24, 390, 58, fill=pal["bg_surface"], outline=pal["border"], width=1)
         self.canvas.create_text(
             40,
-            42,
+            41,
             anchor="w",
             text=f"Drag to grab ({mode_label})  •  ESC to cancel",
-            fill=FG_PRIMARY,
+            fill=pal["fg_primary"],
             font=(UI_FONT, 9, "bold"),
         )
 
+        self._accent = pal["accent"]
         self._start_x = 0
         self._start_y = 0
         self._rect_id: int | None = None
@@ -174,7 +270,7 @@ class RegionOverlay(tk.Toplevel):
         if self._label_id:
             self.canvas.delete(self._label_id)
         self._rect_id = self.canvas.create_rectangle(
-            self._start_x, self._start_y, event.x, event.y, outline=ACCENT, width=2
+            self._start_x, self._start_y, event.x, event.y, outline=self._accent, width=2
         )
 
     def _on_drag(self, event: tk.Event) -> None:
@@ -217,13 +313,17 @@ class WordSelectOverlay(tk.Toplevel):
         image: Image.Image,
         ocr_data: dict[str, Any],
         on_done: Any,
+        palette: dict[str, str] | None = None,
+        dark: bool = False,
     ) -> None:
         super().__init__(master)
-        self.title("Interactive Word Select — Click or Drag Words")
+        pal = palette or THEMES["light"]
+        self._pal = pal
+        self.title("Word Select — Click or Drag Words")
         self.image = image
         self.on_done = on_done
-        self.configure(bg=BG_APP)
-        apply_windows_titlebar(self)
+        self.configure(bg=pal["bg_app"])
+        apply_windows_titlebar(self, dark=dark)
 
         sw = self.winfo_screenwidth() - 120
         sh = self.winfo_screenheight() - 160
@@ -231,13 +331,13 @@ class WordSelectOverlay(tk.Toplevel):
         self.scale = scale
         dw, dh = max(320, int(image.width * scale)), max(200, int(image.height * scale))
 
-        bar = tk.Frame(self, bg=BG_CARD, padx=16, pady=10, highlightbackground=BORDER, highlightthickness=1)
+        bar = tk.Frame(self, bg=pal["bg_surface"], padx=14, pady=9, highlightbackground=pal["border"], highlightthickness=1)
         bar.pack(fill="x")
         tk.Label(
             bar,
-            text="Click words or drag across them  •  Double-click word to copy immediately",
-            bg=BG_CARD,
-            fg=FG_SECONDARY,
+            text="Click or drag words  •  Double-click to copy immediately",
+            bg=pal["bg_surface"],
+            fg=pal["fg_secondary"],
             font=(UI_FONT, 9),
         ).pack(side="left")
 
@@ -245,7 +345,7 @@ class WordSelectOverlay(tk.Toplevel):
             bar,
             text="Copy Selected",
             command=self._copy_selected,
-            bg=ACCENT,
+            bg=pal["accent"],
             fg="#FFFFFF",
             relief="flat",
             bd=0,
@@ -259,8 +359,8 @@ class WordSelectOverlay(tk.Toplevel):
             bar,
             text="Select All",
             command=self._select_all,
-            bg=BG_SUBTLE,
-            fg=FG_PRIMARY,
+            bg=pal["bg_subtle"],
+            fg=pal["fg_primary"],
             relief="flat",
             bd=0,
             padx=10,
@@ -269,8 +369,8 @@ class WordSelectOverlay(tk.Toplevel):
             cursor="hand2",
         ).pack(side="right", padx=8)
 
-        self.canvas = tk.Canvas(self, width=dw, height=dh, bg=BG_APP, highlightthickness=0, cursor="hand2")
-        self.canvas.pack(padx=16, pady=16)
+        self.canvas = tk.Canvas(self, width=dw, height=dh, bg=pal["bg_app"], highlightthickness=0, cursor="hand2")
+        self.canvas.pack(padx=14, pady=14)
 
         resized = image.resize((int(image.width * scale), int(image.height * scale)), Image.Resampling.LANCZOS)
         self._photo = ImageTk.PhotoImage(resized)
@@ -284,12 +384,11 @@ class WordSelectOverlay(tk.Toplevel):
             for w in line.get("words", []):
                 if not w.get("text", "").strip():
                     continue
-                idx = len(self.words)
                 x0 = w["x"] * scale
                 y0 = w["y"] * scale
                 x1 = (w["x"] + w["w"]) * scale
                 y1 = (w["y"] + w["h"]) * scale
-                rect = self.canvas.create_rectangle(x0, y0, x1, y1, outline=ACCENT, width=1)
+                rect = self.canvas.create_rectangle(x0, y0, x1, y1, outline=pal["accent"], width=1)
                 self.words.append({"text": w["text"], "x0": x0, "y0": y0, "x1": x1, "y1": y1})
                 self.rects.append(rect)
 
@@ -311,17 +410,20 @@ class WordSelectOverlay(tk.Toplevel):
         return None
 
     def _refresh_boxes(self) -> None:
+        pal = self._pal
         for i, rect in enumerate(self.rects):
             if i in self.selected:
-                self.canvas.itemconfig(rect, outline=ACCENT_HOVER, width=2, fill=ACCENT_SOFT, stipple="gray25")
+                self.canvas.itemconfig(rect, outline=pal["accent_hover"], width=2, fill=pal["accent_soft"], stipple="gray25")
             else:
-                self.canvas.itemconfig(rect, outline=ACCENT, width=1, fill="")
+                self.canvas.itemconfig(rect, outline=pal["accent"], width=1, fill="")
 
     def _on_press(self, event: tk.Event) -> None:
         self._drag_start = (event.x, event.y)
         if self._drag_box:
             self.canvas.delete(self._drag_box)
-        self._drag_box = self.canvas.create_rectangle(event.x, event.y, event.x, event.y, outline=ACCENT, width=2)
+        self._drag_box = self.canvas.create_rectangle(
+            event.x, event.y, event.x, event.y, outline=self._pal["accent"], width=2
+        )
 
     def _on_drag(self, event: tk.Event) -> None:
         if self._drag_start and self._drag_box:
@@ -371,15 +473,24 @@ class WordSelectOverlay(tk.Toplevel):
 class GrabFrameWindow(tk.Toplevel):
     """Floating always-on-top frame with manual Grab and Live Auto-Watch mode."""
 
-    def __init__(self, master: tk.Tk, on_grab_rect: Any, on_watch_rect: Any) -> None:
+    def __init__(
+        self,
+        master: tk.Tk,
+        on_grab_rect: Any,
+        on_watch_rect: Any,
+        palette: dict[str, str] | None = None,
+        dark: bool = False,
+    ) -> None:
         super().__init__(master)
+        pal = palette or THEMES["light"]
+        self._pal = pal
         self.on_grab_rect = on_grab_rect
         self.on_watch_rect = on_watch_rect
         self.watching = False
         self._watch_job: str | None = None
 
         self.title("Grab Frame")
-        self.geometry("560x240+220+220")
+        self.geometry("540x230+220+220")
         self.attributes("-topmost", True)
         self.configure(bg="#ff00ff")
         if os.path.exists(ICON_PATH):
@@ -387,33 +498,33 @@ class GrabFrameWindow(tk.Toplevel):
                 self.iconbitmap(ICON_PATH)
             except tk.TclError:
                 pass
-        apply_windows_titlebar(self)
+        apply_windows_titlebar(self, dark=dark)
 
         try:
             self.attributes("-transparentcolor", "#ff00ff")
         except tk.TclError:
             self.attributes("-alpha", 0.35)
 
-        toolbar = tk.Frame(self, bg=BG_CARD, pady=8, padx=12, highlightbackground=BORDER, highlightthickness=1)
+        toolbar = tk.Frame(self, bg=pal["bg_surface"], pady=7, padx=12, highlightbackground=pal["border"], highlightthickness=1)
         toolbar.pack(fill="x", side="top")
 
         tk.Label(
             toolbar,
-            text="Arahkan ke video / aplikasi",
-            bg=BG_CARD,
-            fg=FG_SECONDARY,
-            font=(UI_FONT, 9),
+            text="Position over any text or video",
+            bg=pal["bg_surface"],
+            fg=pal["fg_secondary"],
+            font=(UI_FONT, 8),
         ).pack(side="left")
 
         tk.Button(
             toolbar,
             text="⌖  Grab",
             command=self._grab,
-            bg=ACCENT,
+            bg=pal["accent"],
             fg="#FFFFFF",
-            activebackground=ACCENT_HOVER,
+            activebackground=pal["accent_hover"],
             activeforeground="#FFFFFF",
-            font=(UI_FONT, 9, "bold"),
+            font=(UI_FONT, 8, "bold"),
             relief="flat",
             bd=0,
             padx=12,
@@ -425,9 +536,9 @@ class GrabFrameWindow(tk.Toplevel):
             toolbar,
             text="○  Watch (1.5s)",
             command=self._toggle_watch,
-            bg=BG_SUBTLE,
-            fg=FG_PRIMARY,
-            font=(UI_FONT, 9),
+            bg=pal["bg_subtle"],
+            fg=pal["fg_primary"],
+            font=(UI_FONT, 8),
             relief="flat",
             bd=0,
             padx=10,
@@ -436,7 +547,7 @@ class GrabFrameWindow(tk.Toplevel):
         )
         self.watch_btn.pack(side="right", padx=(0, 8))
 
-        self.hole = tk.Frame(self, bg="#ff00ff", highlightbackground=ACCENT, highlightthickness=2)
+        self.hole = tk.Frame(self, bg="#ff00ff", highlightbackground=pal["accent"], highlightthickness=2)
         self.hole.pack(fill="both", expand=True)
         self.protocol("WM_DELETE_WINDOW", self._close)
 
@@ -468,10 +579,10 @@ class GrabFrameWindow(tk.Toplevel):
     def _toggle_watch(self) -> None:
         self.watching = not self.watching
         if self.watching:
-            self.watch_btn.config(text="●  Watching", bg=SUCCESS_SOFT, fg=SUCCESS)
+            self.watch_btn.config(text="●  Watching", bg=self._pal["success_soft"], fg=self._pal["success"])
             self._schedule_watch()
         else:
-            self.watch_btn.config(text="○  Watch (1.5s)", bg=BG_SUBTLE, fg=FG_PRIMARY)
+            self.watch_btn.config(text="○  Watch (1.5s)", bg=self._pal["bg_subtle"], fg=self._pal["fg_primary"])
             if self._watch_job:
                 self.after_cancel(self._watch_job)
                 self._watch_job = None
@@ -492,34 +603,453 @@ class GrabFrameWindow(tk.Toplevel):
         self.destroy()
 
 
-class TextGrabberApp(tk.Tk):
-    """Clean, modern, local offline Windows OCR & text extraction app."""
+class SettingsDialog(tk.Toplevel):
+    """Minimalist Settings modal for AI Base API, API Key, Model, OCR, and Theme."""
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.title("Text Grabber")
-        self.geometry("1160x740")
-        self.minsize(920, 600)
-        self.configure(bg=BG_APP)
+    def __init__(
+        self,
+        master: TextGrabberApp,
+        initial_tab: str = "ai",
+    ) -> None:
+        super().__init__(master)
+        self.app = master
+        self.pal = master.pal
+        self.dark = master.is_dark
+
+        self.title("Settings — Text Grabber")
+        self.geometry("600x610")
+        self.resizable(False, False)
+        self.transient(master)
+        self.grab_set()
+        self.configure(bg=self.pal["bg_app"])
         if os.path.exists(ICON_PATH):
             try:
                 self.iconbitmap(ICON_PATH)
             except tk.TclError:
                 pass
-        apply_windows_titlebar(self)
+        apply_windows_titlebar(self, dark=self.dark)
 
+        s = self.app.store.settings
+        self.var_ai_enabled = tk.BooleanVar(value=bool(s.get("ai_enabled", False)))
+        self.var_provider = tk.StringVar(value=self._detect_provider_name(str(s.get("ai_base_url", ""))))
+        self.var_base_url = tk.StringVar(value=str(s.get("ai_base_url", "")))
+        self.var_api_key = tk.StringVar(value=str(s.get("ai_api_key", "")))
+        self.var_model = tk.StringVar(value=str(s.get("ai_model", "")))
+        self.var_auto_answer = tk.BooleanVar(value=bool(s.get("ai_auto_answer", True)))
+        self.var_copy_answer = tk.BooleanVar(value=bool(s.get("ai_copy_answer", False)))
+        self.var_temperature = tk.StringVar(value=str(s.get("ai_temperature", 0.2)))
+        self.var_theme = tk.StringVar(value=str(s.get("theme", "light")))
+        self.var_auto_copy = tk.BooleanVar(value=bool(s.get("auto_copy", True)))
+        lang_values = [l["tag"] for l in self.app.languages] or ["en-US"]
+        saved_lang = str(s.get("ocr_language") or "")
+        self.var_ocr_lang = tk.StringVar(value=saved_lang if saved_lang in lang_values else lang_values[0])
+        self._lang_values = lang_values
+        self._show_key = False
+        self._tab_buttons: dict[str, tk.Button] = {}
+        self._tabs: dict[str, tk.Frame] = {}
+
+        self._build()
+        self._switch_tab(initial_tab)
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self._center_over_master()
+
+    def _center_over_master(self) -> None:
+        self.update_idletasks()
+        mx = self.app.winfo_rootx() + (self.app.winfo_width() - self.winfo_width()) // 2
+        my = self.app.winfo_rooty() + (self.app.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(20, mx)}+{max(20, my)}")
+
+    @staticmethod
+    def _detect_provider_name(base_url: str) -> str:
+        clean = base_url.strip().rstrip("/").lower()
+        for p in AI_PROVIDER_PRESETS:
+            if p["base_url"] and p["base_url"].rstrip("/").lower() == clean:
+                return p["name"]
+        return "Custom"
+
+    def _build(self) -> None:
+        pal = self.pal
+
+        # Top tab bar
+        hdr = tk.Frame(self, bg=pal["bg_surface"], padx=20, pady=12)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Settings", bg=pal["bg_surface"], fg=pal["fg_primary"], font=(UI_FONT, 12, "bold")).pack(side="left")
+
+        tab_wrap = tk.Frame(hdr, bg=pal["bg_subtle"], padx=3, pady=3)
+        tab_wrap.pack(side="right")
+        for key, label in [("ai", "✦ AI API"), ("general", "⚙ General & OCR")]:
+            b = tk.Button(
+                tab_wrap,
+                text=label,
+                command=lambda k=key: self._switch_tab(k),
+                relief="flat",
+                bd=0,
+                padx=12,
+                pady=4,
+                font=(UI_FONT, 8, "bold"),
+                cursor="hand2",
+            )
+            b.pack(side="left")
+            self._tab_buttons[key] = b
+
+        tk.Frame(self, height=1, bg=pal["border"]).pack(fill="x")
+
+        body = tk.Frame(self, bg=pal["bg_app"], padx=20, pady=16)
+        body.pack(fill="both", expand=True)
+
+        self._build_ai_tab(body)
+        self._build_general_tab(body)
+
+        tk.Frame(self, height=1, bg=pal["border"]).pack(fill="x")
+        footer = tk.Frame(self, bg=pal["bg_surface"], padx=20, pady=12)
+        footer.pack(fill="x", side="bottom")
+
+        self.test_status = tk.Label(footer, text="", bg=pal["bg_surface"], fg=pal["fg_muted"], font=(UI_FONT, 8), anchor="w")
+        self.test_status.pack(side="left", fill="x", expand=True)
+
+        self.app._btn(footer, "Save Settings", self._save, accent=True, small=True).pack(side="right")
+        self.app._btn(footer, "Cancel", self.destroy, ghost=True, small=True).pack(side="right", padx=(0, 8))
+
+    def _entry(self, parent: tk.Widget, textvariable: tk.StringVar, show: str = "") -> tk.Entry:
+        pal = self.pal
+        return tk.Entry(
+            parent,
+            textvariable=textvariable,
+            show=show,
+            bg=pal["bg_input"],
+            fg=pal["fg_primary"],
+            insertbackground=pal["accent"],
+            relief="flat",
+            font=(UI_FONT, 9),
+            highlightbackground=pal["border"],
+            highlightcolor=pal["accent"],
+            highlightthickness=1,
+        )
+
+    def _checkbox(self, parent: tk.Widget, text: str, variable: tk.BooleanVar) -> tk.Checkbutton:
+        pal = self.pal
+        return tk.Checkbutton(
+            parent,
+            text=text,
+            variable=variable,
+            bg=parent.cget("bg"),
+            fg=pal["fg_primary"],
+            selectcolor=pal["bg_input"],
+            activebackground=parent.cget("bg"),
+            activeforeground=pal["fg_primary"],
+            font=(UI_FONT, 9),
+            cursor="hand2",
+        )
+
+    def _build_ai_tab(self, parent: tk.Frame) -> None:
+        pal = self.pal
+        tab = tk.Frame(parent, bg=pal["bg_app"])
+        self._tabs["ai"] = tab
+
+        # Master enable + provider row
+        top_row = tk.Frame(tab, bg=pal["bg_app"])
+        top_row.pack(fill="x", pady=(0, 12))
+        self._checkbox(top_row, "Enable AI Assistant (Answer questions & explain grabs)", self.var_ai_enabled).pack(side="left")
+
+        card = tk.Frame(tab, bg=pal["bg_surface"], padx=16, pady=14, highlightbackground=pal["border"], highlightthickness=1)
+        card.pack(fill="x", pady=(0, 12))
+
+        # Provider Preset
+        r0 = tk.Frame(card, bg=pal["bg_surface"])
+        r0.pack(fill="x", pady=(0, 10))
+        tk.Label(r0, text="Provider Preset", width=15, anchor="w", bg=pal["bg_surface"], fg=pal["fg_secondary"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        preset_names = [p["name"] for p in AI_PROVIDER_PRESETS]
+        prov_cb = ttk.Combobox(r0, textvariable=self.var_provider, values=preset_names, state="readonly")
+        prov_cb.pack(side="left", fill="x", expand=True)
+        prov_cb.bind("<<ComboboxSelected>>", self._on_provider_select)
+
+        # Base API URL
+        r1 = tk.Frame(card, bg=pal["bg_surface"])
+        r1.pack(fill="x", pady=(0, 10))
+        tk.Label(r1, text="Base API URL", width=15, anchor="w", bg=pal["bg_surface"], fg=pal["fg_secondary"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        self.base_url_entry = self._entry(r1, self.var_base_url)
+        self.base_url_entry.pack(side="left", fill="x", expand=True, ipady=4)
+
+        # API Key
+        r2 = tk.Frame(card, bg=pal["bg_surface"])
+        r2.pack(fill="x", pady=(0, 10))
+        tk.Label(r2, text="API Key", width=15, anchor="w", bg=pal["bg_surface"], fg=pal["fg_secondary"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        self.key_entry = self._entry(r2, self.var_api_key, show="•")
+        self.key_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
+        self.key_entry.bind("<KeyRelease>", self._on_key_typed)
+        self.toggle_key_btn = self.app._btn(r2, "Show", self._toggle_key_visibility, outline=True, small=True)
+        self.toggle_key_btn.pack(side="right")
+
+        # Model + Fetch
+        r3 = tk.Frame(card, bg=pal["bg_surface"])
+        r3.pack(fill="x", pady=(0, 10))
+        tk.Label(r3, text="Model", width=15, anchor="w", bg=pal["bg_surface"], fg=pal["fg_secondary"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        self.model_combo = ttk.Combobox(r3, textvariable=self.var_model, values=[self.var_model.get()] if self.var_model.get() else [])
+        self.model_combo.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.fetch_btn = self.app._btn(r3, "↻ Fetch", self._fetch_models_async, outline=True, small=True)
+        self.fetch_btn.pack(side="right")
+
+        # Temperature + Test Connection
+        r4 = tk.Frame(card, bg=pal["bg_surface"])
+        r4.pack(fill="x")
+        tk.Label(r4, text="Temperature", width=15, anchor="w", bg=pal["bg_surface"], fg=pal["fg_secondary"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        temp_entry = self._entry(r4, self.var_temperature)
+        temp_entry.configure(width=8)
+        temp_entry.pack(side="left", ipady=3)
+        tk.Label(r4, text=" (0.0 = exact, 0.7 = creative)", bg=pal["bg_surface"], fg=pal["fg_muted"], font=(UI_FONT, 8)).pack(side="left")
+        self.test_btn = self.app._btn(r4, "⚡ Test Connection", self._test_connection_async, outline=True, small=True)
+        self.test_btn.pack(side="right")
+
+        # Behavior Card
+        beh = tk.Frame(tab, bg=pal["bg_surface"], padx=16, pady=12, highlightbackground=pal["border"], highlightthickness=1)
+        beh.pack(fill="x", pady=(0, 12))
+        self._checkbox(beh, "Auto-answer with AI when grabbed text is a question", self.var_auto_answer).pack(anchor="w")
+        self._checkbox(beh, "Auto-copy AI answer to clipboard", self.var_copy_answer).pack(anchor="w", pady=(4, 0))
+
+        # System Prompt
+        sp_hdr = tk.Frame(tab, bg=pal["bg_app"])
+        sp_hdr.pack(fill="x", pady=(0, 4))
+        tk.Label(sp_hdr, text="System Prompt", bg=pal["bg_app"], fg=pal["fg_secondary"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        self.app._btn(sp_hdr, "Reset Default", self._reset_system_prompt, ghost=True, small=True).pack(side="right")
+
+        self.sys_prompt_text = tk.Text(
+            tab,
+            height=4,
+            bg=pal["bg_input"],
+            fg=pal["fg_primary"],
+            insertbackground=pal["accent"],
+            relief="flat",
+            font=(UI_FONT, 9),
+            wrap="word",
+            padx=10,
+            pady=8,
+            highlightbackground=pal["border"],
+            highlightthickness=1,
+        )
+        self.sys_prompt_text.pack(fill="both", expand=True)
+        self.sys_prompt_text.insert("1.0", str(self.app.store.settings.get("ai_system_prompt") or DEFAULT_AI_SYSTEM_PROMPT))
+
+        tk.Label(
+            tab,
+            text="API key is stored locally in data/store.json only (excluded from git). Supports any OpenAI-compatible API.",
+            bg=pal["bg_app"],
+            fg=pal["fg_muted"],
+            font=(UI_FONT, 8),
+        ).pack(anchor="w", pady=(6, 0))
+
+    def _build_general_tab(self, parent: tk.Frame) -> None:
+        pal = self.pal
+        tab = tk.Frame(parent, bg=pal["bg_app"])
+        self._tabs["general"] = tab
+
+        card = tk.Frame(tab, bg=pal["bg_surface"], padx=16, pady=16, highlightbackground=pal["border"], highlightthickness=1)
+        card.pack(fill="x", pady=(0, 14))
+
+        r1 = tk.Frame(card, bg=pal["bg_surface"])
+        r1.pack(fill="x", pady=(0, 12))
+        tk.Label(r1, text="OCR Language", width=16, anchor="w", bg=pal["bg_surface"], fg=pal["fg_secondary"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        ttk.Combobox(r1, textvariable=self.var_ocr_lang, values=self._lang_values, state="readonly", width=18).pack(side="left")
+
+        r2 = tk.Frame(card, bg=pal["bg_surface"])
+        r2.pack(fill="x", pady=(0, 12))
+        tk.Label(r2, text="Appearance", width=16, anchor="w", bg=pal["bg_surface"], fg=pal["fg_secondary"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        for val, lbl in [("light", "☀ Light"), ("dark", "☾ Dark")]:
+            tk.Radiobutton(
+                r2,
+                text=lbl,
+                variable=self.var_theme,
+                value=val,
+                bg=pal["bg_surface"],
+                fg=pal["fg_primary"],
+                selectcolor=pal["bg_subtle"],
+                activebackground=pal["bg_surface"],
+                font=(UI_FONT, 9),
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 14))
+
+        self._checkbox(card, "Auto-copy grabbed text to clipboard after OCR", self.var_auto_copy).pack(anchor="w")
+
+        # Shortcuts card
+        sc = tk.Frame(tab, bg=pal["bg_surface"], padx=16, pady=14, highlightbackground=pal["border"], highlightthickness=1)
+        sc.pack(fill="x")
+        hdr = tk.Frame(sc, bg=pal["bg_surface"])
+        hdr.pack(fill="x", pady=(0, 10))
+        tk.Label(hdr, text="Keyboard Shortcuts", bg=pal["bg_surface"], fg=pal["fg_primary"], font=(UI_FONT, 10, "bold")).pack(side="left")
+        self.app._btn(hdr, "⌘ Install Windows Shortcut", self.app.install_windows_shortcut, outline=True, small=True).pack(side="right")
+
+        shortcuts = [
+            ("Ctrl + Alt + G", "Global Grab Screen (works from any app / tray)"),
+            ("Ctrl + Alt + F", "Global Grab Frame (floating Live Watch frame)"),
+            ("Ctrl + N / Ctrl + G", "Grab Screen when app is focused"),
+            ("Ctrl + Shift + A", "Ask AI to answer / explain current text"),
+            ("Ctrl + P", "Toggle Source Image Preview pane"),
+            ("Ctrl + V", "Paste image from clipboard & run OCR"),
+            ("Ctrl + ,", "Open Settings"),
+        ]
+        for keys, desc in shortcuts:
+            row = tk.Frame(sc, bg=pal["bg_surface"])
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text=keys, width=20, anchor="w", bg=pal["bg_subtle"], fg=pal["fg_primary"], font=(MONO_FONT, 8, "bold"), padx=6, pady=2).pack(side="left")
+            tk.Label(row, text=desc, anchor="w", bg=pal["bg_surface"], fg=pal["fg_secondary"], font=(UI_FONT, 8), padx=10).pack(side="left")
+
+    def _switch_tab(self, key: str) -> None:
+        pal = self.pal
+        for k, frame in self._tabs.items():
+            if k == key:
+                frame.pack(fill="both", expand=True)
+                self._tab_buttons[k].config(bg=pal["bg_surface"], fg=pal["accent"])
+            else:
+                frame.pack_forget()
+                self._tab_buttons[k].config(bg=pal["bg_subtle"], fg=pal["fg_secondary"])
+
+    def _on_provider_select(self, _e: Any = None) -> None:
+        name = self.var_provider.get()
+        preset = next((p for p in AI_PROVIDER_PRESETS if p["name"] == name), None)
+        if not preset or name == "Custom":
+            return
+        self.var_base_url.set(preset["base_url"])
+        self.var_model.set(preset["default_model"])
+        if not preset["requires_key"]:
+            self.var_ai_enabled.set(True)
+
+    def _on_key_typed(self, _e: Any = None) -> None:
+        if self.var_api_key.get().strip() and not self.var_ai_enabled.get():
+            self.var_ai_enabled.set(True)
+
+    def _toggle_key_visibility(self) -> None:
+        self._show_key = not self._show_key
+        self.key_entry.config(show="" if self._show_key else "•")
+        self.toggle_key_btn.config(text="Hide" if self._show_key else "Show")
+
+    def _reset_system_prompt(self) -> None:
+        self.sys_prompt_text.delete("1.0", "end")
+        self.sys_prompt_text.insert("1.0", DEFAULT_AI_SYSTEM_PROMPT)
+
+    def _collect_draft_settings(self) -> dict[str, Any]:
+        try:
+            temp = max(0.0, min(2.0, float(self.var_temperature.get().strip())))
+        except ValueError:
+            temp = 0.2
+        return {
+            "theme": self.var_theme.get(),
+            "auto_copy": self.var_auto_copy.get(),
+            "ocr_language": self.var_ocr_lang.get(),
+            "ai_enabled": self.var_ai_enabled.get(),
+            "ai_base_url": self.var_base_url.get().strip(),
+            "ai_api_key": self.var_api_key.get().strip(),
+            "ai_model": self.var_model.get().strip(),
+            "ai_auto_answer": self.var_auto_answer.get(),
+            "ai_copy_answer": self.var_copy_answer.get(),
+            "ai_temperature": temp,
+            "ai_system_prompt": self.sys_prompt_text.get("1.0", "end-1c").strip() or DEFAULT_AI_SYSTEM_PROMPT,
+        }
+
+    def _test_connection_async(self) -> None:
+        draft = self._collect_draft_settings()
+        self.test_status.config(text="Testing connection...", fg=self.pal["fg_muted"])
+        self.test_btn.config(state="disabled")
+
+        def worker() -> None:
+            ok, msg = test_ai_connection(draft)
+            self.app.after(0, lambda: self._on_test_done(ok, msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_test_done(self, ok: bool, msg: str) -> None:
+        if not self.winfo_exists():
+            return
+        self.test_btn.config(state="normal")
+        if ok:
+            self.test_status.config(text=f"✓ {msg}", fg=self.pal["success"])
+            if not self.var_ai_enabled.get():
+                self.var_ai_enabled.set(True)
+        else:
+            self.test_status.config(text=f"✕ {msg[:80]}", fg=self.pal["danger"])
+
+    def _fetch_models_async(self) -> None:
+        base_url = self.var_base_url.get().strip()
+        api_key = self.var_api_key.get().strip()
+        if not base_url:
+            self.test_status.config(text="Enter Base API URL first.", fg=self.pal["danger"])
+            return
+        self.test_status.config(text="Fetching models...", fg=self.pal["fg_muted"])
+        self.fetch_btn.config(state="disabled")
+
+        def worker() -> None:
+            try:
+                models = fetch_ai_models(base_url, api_key)
+                self.app.after(0, lambda: self._on_models_fetched(models, None))
+            except Exception as exc:
+                self.app.after(0, lambda err=str(exc): self._on_models_fetched([], err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_models_fetched(self, models: list[str], error: str | None) -> None:
+        if not self.winfo_exists():
+            return
+        self.fetch_btn.config(state="normal")
+        if error:
+            self.test_status.config(text=f"✕ {error[:80]}", fg=self.pal["danger"])
+            return
+        if not models:
+            self.test_status.config(text="No models returned by endpoint.", fg=self.pal["fg_muted"])
+            return
+        self.model_combo["values"] = models
+        if not self.var_model.get().strip():
+            self.var_model.set(models[0])
+        self.test_status.config(text=f"✓ Loaded {len(models)} models.", fg=self.pal["success"])
+
+    def _save(self) -> None:
+        draft = self._collect_draft_settings()
+        # Automatically enable AI if user provided a key or local URL with model and left enabled off? No—respect checkbox,
+        # except validate if enabled without key on remote URL.
+        if draft["ai_enabled"]:
+            if not draft["ai_base_url"] or not draft["ai_model"]:
+                messagebox.showwarning("AI Settings", "Please enter both Base API URL and Model.", parent=self)
+                return
+            if not draft["ai_api_key"] and not is_local_base_url(draft["ai_base_url"]):
+                messagebox.showwarning("AI Settings", "Please enter your API Key (or use a local Base API URL like Ollama).", parent=self)
+                return
+
+        self.app.apply_settings(draft)
+        self.destroy()
+
+
+class TextGrabberApp(tk.Tk):
+    """Minimalist, powerful local Windows OCR & optional AI assistant desktop app."""
+
+    def __init__(self) -> None:
+        super().__init__()
         self.store = LocalStore()
         self.languages = list_ocr_languages()
+
+        self.title("Text Grabber")
+        self.geometry("1120x690")
+        self.minsize(820, 520)
+        if os.path.exists(ICON_PATH):
+            try:
+                self.iconbitmap(ICON_PATH)
+            except tk.TclError:
+                pass
+
+        # Runtime state (persists cleanly across theme switches)
         self.current_image: Image.Image | None = None
         self.current_source_name: str = ""
         self.current_ocr_data: dict[str, Any] | None = None
         self.pdf_doc: PdfDocument | None = None
         self.pdf_page_index: int = 0
         self.table_data: list[list[str]] = []
+        self._last_ai_answer: str = ""
+        self._last_ai_model: str = ""
+        self._ai_busy: bool = False
+        self._ai_request_seq: int = 0
 
-        self._preview_visible = True
-        self._cleanup_visible = False
+        self._preview_visible = False
+        self._ai_panel_visible = False
+        self._tools_visible = False
         self._silent_mode = False
+        self._active_view = "editor"
+        self._was_visible_before_grab = True
         self._watch_seen_lines: set[str] = set()
         self._preview_photo: ImageTk.PhotoImage | None = None
         self._preview_scale: float = 1.0
@@ -528,18 +1058,46 @@ class TextGrabberApp(tk.Tk):
         self._drag_rect: int | None = None
         self._grab_frame: GrabFrameWindow | None = None
         self._hotkey_stop = threading.Event()
+        self._hotkey_summary = "Ctrl+Alt+G Grab  •  Ctrl+Alt+F Frame"
+
+        # Persistent Tkinter variables
+        lang_values = [l["tag"] for l in self.languages] or ["en-US"]
+        saved_lang = str(self.store.settings.get("ocr_language") or "")
+        self.lang_var = tk.StringVar(value=saved_lang if saved_lang in lang_values else lang_values[0])
+        self.mode_var = tk.StringVar(value="Standard")
+        self.auto_copy_var = tk.BooleanVar(value=bool(self.store.settings.get("auto_copy", True)))
+        self.opt_invert = tk.BooleanVar(value=False)
+        self.opt_contrast = tk.BooleanVar(value=False)
+        self.opt_trim = tk.BooleanVar(value=True)
+        self.opt_no_blank = tk.BooleanVar(value=False)
+        self.opt_unwrap = tk.BooleanVar(value=False)
+        self.opt_ascii = tk.BooleanVar(value=False)
+        self.regex_var = tk.BooleanVar(value=False)
+        self.preset_var = tk.StringVar()
+        self.history_filter_var = tk.StringVar()
+        self.status_var = tk.StringVar(value=f"Ready  •  {self._hotkey_summary}")
+
+        self._root_container: tk.Frame | None = None
         self._mode_buttons: dict[str, tk.Button] = {}
         self._nav_buttons: dict[str, tk.Button] = {}
+        self.views: dict[str, tk.Frame] = {}
 
-        self._configure_styles()
         self._build_ui()
         self._refresh_history_and_snippets()
         self._refresh_presets_combo()
         self._start_global_hotkey_listener()
 
+        self.bind("<Control-v>", lambda _e: self._on_ctrl_v())
+        self.bind("<Control-n>", lambda _e: self.start_fullscreen_grab())
+        self.bind("<Control-g>", lambda _e: self.start_fullscreen_grab())
+        self.bind("<Control-p>", lambda _e: self._toggle_preview())
+        self.bind("<Control-Shift-A>", lambda _e: self.ask_ai_for_editor())
+        self.bind("<Control-Shift-a>", lambda _e: self.ask_ai_for_editor())
+        self.bind("<Control-comma>", lambda _e: self.open_settings())
+
         self.tray = WinTrayIcon(
             icon_path=ICON_PATH,
-            tooltip="Text Grabber — Local Offline OCR",
+            tooltip="Text Grabber — Local OCR & AI",
             on_open=lambda: self.after(0, self._restore_from_tray),
             on_grab=lambda: self.after(0, self.start_fullscreen_grab),
             on_frame=lambda: self.after(0, self.open_grab_frame),
@@ -550,102 +1108,95 @@ class TextGrabberApp(tk.Tk):
         self.tray.start()
         self.protocol("WM_DELETE_WINDOW", self._minimize_to_tray)
 
+    @property
+    def theme_name(self) -> str:
+        t = str(self.store.settings.get("theme", "light"))
+        return t if t in THEMES else "light"
+
+    @property
+    def is_dark(self) -> bool:
+        return self.theme_name == "dark"
+
+    @property
+    def pal(self) -> dict[str, str]:
+        return THEMES[self.theme_name]
+
     def _configure_styles(self) -> None:
+        pal = self.pal
         style = ttk.Style(self)
         style.theme_use("clam")
         style.configure(
             "TCombobox",
-            fieldbackground=BG_CARD,
-            background=BG_CARD,
-            foreground=FG_PRIMARY,
-            bordercolor=BORDER,
-            lightcolor=BORDER,
-            darkcolor=BORDER,
-            arrowcolor=FG_SECONDARY,
+            fieldbackground=pal["bg_input"],
+            background=pal["bg_subtle"],
+            foreground=pal["fg_primary"],
+            bordercolor=pal["border"],
+            lightcolor=pal["border"],
+            darkcolor=pal["border"],
+            arrowcolor=pal["fg_secondary"],
             padding=4,
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", pal["bg_input"])],
+            foreground=[("readonly", pal["fg_primary"])],
         )
         style.configure(
             "Treeview",
-            background=BG_CARD,
-            foreground=FG_PRIMARY,
-            fieldbackground=BG_CARD,
-            rowheight=30,
+            background=pal["bg_surface"],
+            foreground=pal["fg_primary"],
+            fieldbackground=pal["bg_surface"],
+            rowheight=28,
             borderwidth=0,
             font=(UI_FONT, 9),
         )
         style.configure(
             "Treeview.Heading",
-            background=BG_SUBTLE,
-            foreground=FG_SECONDARY,
+            background=pal["bg_subtle"],
+            foreground=pal["fg_secondary"],
             borderwidth=0,
-            font=(UI_FONT, 9, "bold"),
+            font=(UI_FONT, 8, "bold"),
         )
-        style.map("Treeview", background=[("selected", ACCENT_SOFT)], foreground=[("selected", ACCENT)])
+        style.map("Treeview", background=[("selected", pal["accent_soft"])], foreground=[("selected", pal["accent"])])
 
     def _build_ui(self) -> None:
-        # 1. Above-the-fold Header Card
-        header_wrap = tk.Frame(self, bg=BG_APP, padx=24, pady=16)
-        header_wrap.pack(fill="x")
+        # Preserve live text when rebuilding UI for theme changes
+        saved_editor = self.get_editor_text() if hasattr(self, "editor") and self.editor.winfo_exists() else ""
+        saved_find = self.find_entry.get() if hasattr(self, "find_entry") and self.find_entry.winfo_exists() else ""
+        saved_rep = self.replace_entry.get() if hasattr(self, "replace_entry") and self.replace_entry.winfo_exists() else ""
 
-        title_row = tk.Frame(header_wrap, bg=BG_APP)
-        title_row.pack(fill="x", pady=(0, 16))
+        if self._root_container is not None:
+            self._root_container.destroy()
 
-        title_left = tk.Frame(title_row, bg=BG_APP)
-        title_left.pack(side="left")
-        tk.Label(title_left, text="Text Grabber", bg=BG_APP, fg=FG_PRIMARY, font=(UI_FONT, 16, "bold")).pack(anchor="w")
-        tk.Label(
-            title_left,
-            text="Ekstrak teks dari gambar, video, PDF, dan layar secara lokal",
-            bg=BG_APP,
-            fg=FG_MUTED,
-            font=(UI_FONT, 9),
-        ).pack(anchor="w", pady=(2, 0))
+        pal = self.pal
+        self.configure(bg=pal["bg_app"])
+        apply_windows_titlebar(self, dark=self.is_dark)
+        self._configure_styles()
 
-        chips = tk.Frame(title_row, bg=BG_APP)
-        chips.pack(side="right")
+        self._mode_buttons = {}
+        self._nav_buttons = {}
+        self.views = {}
 
-        self.summary_label = tk.Label(
-            chips,
-            text=f"◫  {len(self.store.history)} tersimpan",
-            bg=BG_CARD,
-            fg=FG_SECONDARY,
-            font=(UI_FONT, 9),
-            padx=12,
-            pady=6,
-            highlightbackground=BORDER,
-            highlightthickness=1,
-        )
-        self.summary_label.pack(side="left", padx=(0, 8))
+        root = tk.Frame(self, bg=pal["bg_app"])
+        root.pack(fill="both", expand=True)
+        self._root_container = root
 
-        tk.Label(
-            chips,
-            text="●  Offline OCR",
-            bg=SUCCESS_SOFT,
-            fg=SUCCESS,
-            font=(UI_FONT, 9, "bold"),
-            padx=12,
-            pady=6,
-        ).pack(side="left", padx=(0, 8))
+        # 1. Slim Single-Row Command Bar
+        topbar = tk.Frame(root, bg=pal["bg_surface"], padx=14, pady=9)
+        topbar.pack(fill="x")
 
-        self.silent_btn = self._btn(chips, "◔  Silent: Off", self._toggle_silent_mode, outline=True)
-        self.silent_btn.pack(side="left", padx=(0, 8))
-        self._btn(chips, "⌘  Shortcut", self.install_windows_shortcut, outline=True).pack(side="left")
+        # Left: Primary capture controls
+        self._btn(topbar, "⌖  Grab", self.start_fullscreen_grab, accent=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(topbar, "⛶ Frame", self.open_grab_frame, outline=True, small=True).pack(side="left", padx=(0, 5))
+        self._btn(topbar, "◫ Open", self.open_file_dialog, outline=True, small=True).pack(side="left", padx=(0, 5))
+        self._btn(topbar, "⎘ Paste", self.paste_clipboard_image, outline=True, small=True).pack(side="left")
 
-        # 2. Action Toolbar Card
-        toolbar_card = tk.Frame(header_wrap, bg=BG_CARD, padx=16, pady=12, highlightbackground=BORDER, highlightthickness=1)
-        toolbar_card.pack(fill="x")
+        tk.Frame(topbar, width=1, bg=pal["border"]).pack(side="left", fill="y", padx=12, pady=2)
 
-        self._btn(toolbar_card, "⌖  Grab Screen", self.start_fullscreen_grab, accent=True).pack(side="left", padx=(0, 8))
-        self._btn(toolbar_card, "⛶  Frame", self.open_grab_frame, outline=True).pack(side="left", padx=(0, 8))
-        self._btn(toolbar_card, "◫  Open File", self.open_file_dialog, outline=True).pack(side="left", padx=(0, 8))
-        self._btn(toolbar_card, "⎘  Paste", self.paste_clipboard_image, outline=True).pack(side="left")
-
-        tk.Frame(toolbar_card, width=1, bg=BORDER).pack(side="left", fill="y", padx=14, pady=2)
-
-        self.mode_var = tk.StringVar(value="Standard")
-        seg = tk.Frame(toolbar_card, bg=BG_SUBTLE, padx=4, pady=4, highlightbackground=BORDER, highlightthickness=1)
-        seg.pack(side="left", padx=(0, 12))
-        for label, val in [("Standard", "Standard"), ("1-Line", "Single Line"), ("Table", "Table"), ("Words", "Words")]:
+        # Center: Compact Capture Mode Pill
+        seg = tk.Frame(topbar, bg=pal["bg_subtle"], padx=3, pady=3)
+        seg.pack(side="left")
+        for label, val in [("Text", "Standard"), ("1-Line", "Single Line"), ("Table", "Table"), ("Words", "Words")]:
             b = tk.Button(
                 seg,
                 text=label,
@@ -659,284 +1210,325 @@ class TextGrabberApp(tk.Tk):
             )
             b.pack(side="left")
             self._mode_buttons[val] = b
-        self._set_mode("Standard")
+        self._set_mode(self.mode_var.get())
 
-        lang_values = [l["tag"] for l in self.languages] or ["en-US"]
-        self.lang_var = tk.StringVar(value=lang_values[0])
-        ttk.Combobox(toolbar_card, textvariable=self.lang_var, values=lang_values, state="readonly", width=7).pack(side="left", padx=(0, 10))
+        # Right: Utility & AI icons
+        self._btn(topbar, "⚙", self.open_settings, ghost=True, small=True).pack(side="right")
+        theme_icon = "☀" if self.is_dark else "☾"
+        self._btn(topbar, theme_icon, self._toggle_theme, ghost=True, small=True).pack(side="right", padx=(0, 2))
+        self.silent_btn = self._btn(
+            topbar,
+            "● Silent" if self._silent_mode else "◔ Silent",
+            self._toggle_silent_mode,
+            ghost=True,
+            small=True,
+        )
+        self.silent_btn.pack(side="right", padx=(0, 2))
+        self.toggle_preview_btn = self._btn(topbar, "◧ Preview", self._toggle_preview, ghost=True, small=True)
+        self.toggle_preview_btn.pack(side="right", padx=(0, 4))
+        self.ai_toggle_btn = self._btn(topbar, "✦ AI", self._toggle_ai_panel, ai=True, small=True)
+        self.ai_toggle_btn.pack(side="right", padx=(0, 6))
 
-        self.auto_copy_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(
-            toolbar_card,
-            text="Auto-Copy",
-            variable=self.auto_copy_var,
-            bg=BG_CARD,
-            fg=FG_SECONDARY,
-            selectcolor=BG_CARD,
-            activebackground=BG_CARD,
-            activeforeground=FG_PRIMARY,
-            font=(UI_FONT, 9),
-        ).pack(side="left")
+        tk.Frame(root, height=1, bg=pal["border"]).pack(fill="x")
 
-        self.toggle_preview_btn = self._btn(toolbar_card, "◧  Hide Preview", self._toggle_preview, ghost=True)
-        self.toggle_preview_btn.pack(side="right")
+        # 2. Main Flexible Paned Workspace
+        self.paned = tk.PanedWindow(
+            root,
+            orient="horizontal",
+            bg=pal["bg_app"],
+            sashwidth=6,
+            sashrelief="flat",
+            bd=0,
+        )
+        self.paned.pack(fill="both", expand=True)
 
-        # 3. Main Content Area
-        self.paned = tk.PanedWindow(self, orient="horizontal", bg=BG_APP, sashwidth=16, sashrelief="flat")
-        self.paned.pack(fill="both", expand=True, padx=24, pady=(0, 8))
+        # Pane A: Collapsible Source Preview
+        self.left_frame = tk.Frame(self.paned, bg=pal["bg_surface"])
+        self._build_preview_pane()
 
-        # Left Card: Source Preview
-        self.left_frame = tk.Frame(self.paned, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
-        self.paned.add(self.left_frame, width=420)
+        # Pane B: Core Workspace (Editor / Table / History)
+        self.center_frame = tk.Frame(self.paned, bg=pal["bg_surface"])
+        self._build_center_pane()
+        self.paned.add(self.center_frame, minsize=460)
 
-        left_hdr = tk.Frame(self.left_frame, bg=BG_CARD, padx=16, pady=12)
-        left_hdr.pack(fill="x")
-        self.source_label = tk.Label(left_hdr, text="Preview Sumber", bg=BG_CARD, fg=FG_PRIMARY, font=(UI_FONT, 10, "bold"))
+        # Pane C: Collapsible AI Assistant Panel
+        self.ai_frame = tk.Frame(self.paned, bg=pal["bg_surface"])
+        self._build_ai_pane()
+
+        if self._preview_visible:
+            self.paned.add(self.left_frame, before=self.center_frame, width=340, minsize=240)
+        if self._ai_panel_visible:
+            self.paned.add(self.ai_frame, after=self.center_frame, width=370, minsize=280)
+
+        # 3. Ultra-Thin Footer Status Bar
+        tk.Frame(root, height=1, bg=pal["border"]).pack(fill="x")
+        footer = tk.Frame(root, bg=pal["bg_app"], padx=14, pady=5)
+        footer.pack(fill="x", side="bottom")
+        tk.Label(footer, textvariable=self.status_var, bg=pal["bg_app"], fg=pal["fg_muted"], anchor="w", font=(UI_FONT, 8)).pack(side="left")
+
+        self.ai_badge_label = tk.Label(footer, text="", bg=pal["bg_app"], fg=pal["fg_muted"], font=(UI_FONT, 8), cursor="hand2")
+        self.ai_badge_label.pack(side="right")
+        self.ai_badge_label.bind("<Button-1>", lambda _e: self.open_settings("ai"))
+
+        self.lang_badge_label = tk.Label(footer, text="", bg=pal["bg_app"], fg=pal["fg_muted"], font=(UI_FONT, 8), cursor="hand2")
+        self.lang_badge_label.pack(side="right", padx=(0, 12))
+        self.lang_badge_label.bind("<Button-1>", lambda _e: self.open_settings("general"))
+
+        # Restore live state
+        if self._tools_visible:
+            self.tools_drawer.pack(fill="x", before=self.editor_wrap, padx=14, pady=(0, 8))
+        if saved_editor:
+            self._set_editor_text(saved_editor)
+        if saved_find:
+            self.find_entry.insert(0, saved_find)
+        if saved_rep:
+            self.replace_entry.insert(0, saved_rep)
+        if self.table_data:
+            self._load_table(self.table_data)
+        if self.current_image is not None:
+            self.source_label.config(text=f"{self.current_source_name} · {self.current_image.width}×{self.current_image.height}")
+            self.after(30, self._render_preview)
+        if self.pdf_doc is not None:
+            self.pdf_page_label.config(text=f"{self.pdf_page_index + 1} / {self.pdf_doc.page_count}")
+            self.pdf_bar.pack(fill="x", side="bottom")
+
+        self._switch_view(self._active_view)
+        self._refresh_ai_indicators()
+        self._refresh_ai_view()
+        self._refresh_history_and_snippets()
+        self._refresh_presets_combo()
+
+    def _build_preview_pane(self) -> None:
+        pal = self.pal
+        hdr = tk.Frame(self.left_frame, bg=pal["bg_surface"], padx=12, pady=8)
+        hdr.pack(fill="x")
+        self.source_label = tk.Label(hdr, text="Source Preview", bg=pal["bg_surface"], fg=pal["fg_primary"], font=(UI_FONT, 9, "bold"))
         self.source_label.pack(side="left")
-        self._btn(left_hdr, "↻  Re-OCR", self.re_ocr_current, small=True, outline=True).pack(side="right")
+        self._btn(hdr, "✕", self._toggle_preview, ghost=True, small=True).pack(side="right")
+        self._btn(hdr, "↻ Re-OCR", self.re_ocr_current, outline=True, small=True).pack(side="right", padx=(0, 4))
 
-        enhance_bar = tk.Frame(self.left_frame, bg=BG_SUBTLE, padx=16, pady=6)
-        enhance_bar.pack(fill="x")
-        self.opt_invert = tk.BooleanVar(value=False)
-        self.opt_contrast = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            enhance_bar,
-            text="Invert (Dark UI)",
-            variable=self.opt_invert,
-            command=self._render_preview,
-            bg=BG_SUBTLE,
-            fg=FG_SECONDARY,
-            selectcolor=BG_CARD,
-            activebackground=BG_SUBTLE,
-            font=(UI_FONT, 8),
-        ).pack(side="left", padx=(0, 10))
-        tk.Checkbutton(
-            enhance_bar,
-            text="High Contrast",
-            variable=self.opt_contrast,
-            command=self._render_preview,
-            bg=BG_SUBTLE,
-            fg=FG_SECONDARY,
-            selectcolor=BG_CARD,
-            activebackground=BG_SUBTLE,
-            font=(UI_FONT, 8),
-        ).pack(side="left")
+        enh = tk.Frame(self.left_frame, bg=pal["bg_subtle"], padx=12, pady=5)
+        enh.pack(fill="x")
+        for text, var in [("Invert", self.opt_invert), ("High Contrast", self.opt_contrast)]:
+            tk.Checkbutton(
+                enh,
+                text=text,
+                variable=var,
+                command=self._render_preview,
+                bg=pal["bg_subtle"],
+                fg=pal["fg_secondary"],
+                selectcolor=pal["bg_input"],
+                activebackground=pal["bg_subtle"],
+                font=(UI_FONT, 8),
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 10))
 
-        tk.Frame(self.left_frame, height=1, bg=BORDER).pack(fill="x")
+        tk.Frame(self.left_frame, height=1, bg=pal["border"]).pack(fill="x")
 
-        self.preview_canvas = tk.Canvas(self.left_frame, bg=BG_APP, highlightthickness=0, cursor="crosshair")
-        self.preview_canvas.pack(fill="both", expand=True, padx=16, pady=16)
+        self.preview_canvas = tk.Canvas(self.left_frame, bg=pal["bg_app"], highlightthickness=0, cursor="crosshair")
+        self.preview_canvas.pack(fill="both", expand=True, padx=10, pady=10)
         self.preview_canvas.bind("<Configure>", lambda _e: self._render_preview())
         self.preview_canvas.bind("<ButtonPress-1>", self._preview_press)
         self.preview_canvas.bind("<B1-Motion>", self._preview_drag)
         self.preview_canvas.bind("<ButtonRelease-1>", self._preview_release)
 
-        self.pdf_bar = tk.Frame(self.left_frame, bg=BG_SUBTLE, padx=16, pady=10)
-        self._btn(self.pdf_bar, "◀", lambda: self._pdf_step(-1), small=True, outline=True).pack(side="left")
-        self.pdf_page_label = tk.Label(self.pdf_bar, text="1 / 1", bg=BG_SUBTLE, fg=FG_PRIMARY, font=(UI_FONT, 9, "bold"))
-        self.pdf_page_label.pack(side="left", padx=12)
-        self._btn(self.pdf_bar, "▶", lambda: self._pdf_step(1), small=True, outline=True).pack(side="left")
-        self._btn(self.pdf_bar, "OCR All Pages", self.ocr_all_pdf_pages, small=True, accent=True).pack(side="right")
+        self.pdf_bar = tk.Frame(self.left_frame, bg=pal["bg_subtle"], padx=12, pady=8)
+        self._btn(self.pdf_bar, "◀", lambda: self._pdf_step(-1), outline=True, small=True).pack(side="left")
+        self.pdf_page_label = tk.Label(self.pdf_bar, text="1 / 1", bg=pal["bg_subtle"], fg=pal["fg_primary"], font=(UI_FONT, 8, "bold"))
+        self.pdf_page_label.pack(side="left", padx=10)
+        self._btn(self.pdf_bar, "▶", lambda: self._pdf_step(1), outline=True, small=True).pack(side="left")
+        self._btn(self.pdf_bar, "OCR All", self.ocr_all_pdf_pages, accent=True, small=True).pack(side="right")
 
-        # Right Card: 3-Item Navigation
-        self.right_frame = tk.Frame(self.paned, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
-        self.paned.add(self.right_frame, width=680)
-
-        nav_bar = tk.Frame(self.right_frame, bg=BG_CARD, padx=16, pady=10)
+    def _build_center_pane(self) -> None:
+        pal = self.pal
+        nav_bar = tk.Frame(self.center_frame, bg=pal["bg_surface"], padx=14, pady=7)
         nav_bar.pack(fill="x")
-        for key, label in [("editor", "✎  Editor"), ("table", "⊞  Table"), ("history", "◷  History")]:
+
+        for key, label in [("editor", "Editor"), ("table", "Table"), ("history", "History")]:
             btn = tk.Button(
                 nav_bar,
                 text=label,
                 command=lambda k=key: self._switch_view(k),
                 relief="flat",
                 bd=0,
-                padx=14,
-                pady=6,
+                padx=11,
+                pady=4,
                 font=(UI_FONT, 9, "bold"),
                 cursor="hand2",
             )
-            btn.pack(side="left", padx=(0, 8))
+            btn.pack(side="left", padx=(0, 4))
             self._nav_buttons[key] = btn
 
-        self.counts_label = tk.Label(nav_bar, text="0 chars  •  0 words", bg=BG_CARD, fg=FG_MUTED, font=(UI_FONT, 9))
+        self.counts_label = tk.Label(nav_bar, text="0 words · 0 chars", bg=pal["bg_surface"], fg=pal["fg_muted"], font=(UI_FONT, 8))
         self.counts_label.pack(side="right")
 
-        tk.Frame(self.right_frame, height=1, bg=BORDER).pack(fill="x")
+        tk.Frame(self.center_frame, height=1, bg=pal["border"]).pack(fill="x")
 
-        self.view_container = tk.Frame(self.right_frame, bg=BG_CARD)
+        self.view_container = tk.Frame(self.center_frame, bg=pal["bg_surface"])
         self.view_container.pack(fill="both", expand=True)
 
-        self.views: dict[str, tk.Frame] = {}
         self._build_editor_tab()
         self._build_table_tab()
         self._build_history_tab()
-        self._switch_view("editor")
-
-        # 4. Minimal Footer
-        footer = tk.Frame(self, bg=BG_APP, padx=24, pady=10)
-        footer.pack(fill="x", side="bottom")
-        self.status_var = tk.StringVar(value="Siap  •  Ctrl+N / Ctrl+G / Ctrl+Shift+G Grab Screen  •  Ctrl+Shift+F Frame")
-        tk.Label(footer, textvariable=self.status_var, bg=BG_APP, fg=FG_MUTED, anchor="w", font=(UI_FONT, 8)).pack(side="left")
-
-        self.bind("<Control-v>", lambda _e: self._on_ctrl_v())
-        self.bind("<Control-n>", lambda _e: self.start_fullscreen_grab())
-        self.bind("<Control-g>", lambda _e: self.start_fullscreen_grab())
-
-    def _switch_view(self, key: str) -> None:
-        for k, frame in self.views.items():
-            if k == key:
-                frame.pack(fill="both", expand=True)
-                self._nav_buttons[k].config(bg=ACCENT_SOFT, fg=ACCENT)
-            else:
-                frame.pack_forget()
-                self._nav_buttons[k].config(bg=BG_CARD, fg=FG_SECONDARY)
-
-    def _set_mode(self, mode: str) -> None:
-        self.mode_var.set(mode)
-        for val, btn in self._mode_buttons.items():
-            if val == mode:
-                btn.config(bg=BG_CARD, fg=ACCENT)
-            else:
-                btn.config(bg=BG_SUBTLE, fg=FG_SECONDARY)
 
     def _build_editor_tab(self) -> None:
-        tab = tk.Frame(self.view_container, bg=BG_CARD)
+        pal = self.pal
+        tab = tk.Frame(self.view_container, bg=pal["bg_surface"])
         self.views["editor"] = tab
 
-        bar = tk.Frame(tab, bg=BG_CARD, padx=16, pady=12)
+        bar = tk.Frame(tab, bg=pal["bg_surface"], padx=14, pady=8)
         bar.pack(fill="x")
 
-        self._btn(bar, "⎘  Copy", self.copy_editor_to_clipboard, accent=True, small=True).pack(side="left", padx=(0, 8))
-        self._btn(bar, "✦  Cleanup", self._toggle_cleanup_drawer, small=True, outline=True).pack(side="left", padx=(0, 8))
-        self._btn(bar, "SQL IN", self.format_editor_sql_in, small=True, outline=True).pack(side="left", padx=(0, 6))
-        self._btn(bar, "→ Table", self.parse_editor_to_table, small=True, outline=True).pack(side="left", padx=(0, 6))
-        self._btn(bar, "1-Line", lambda: self._set_editor_text(clean_text(self.get_editor_text(), CleanupOptions(single_line=True))), small=True, ghost=True).pack(side="left", padx=(0, 4))
-        self._btn(bar, "Unwrap", lambda: self._set_editor_text(clean_text(self.get_editor_text(), CleanupOptions(unwrap_paragraphs=True))), small=True, ghost=True).pack(side="left")
+        self._btn(bar, "⎘ Copy", self.copy_editor_to_clipboard, accent=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(bar, "✦ Ask AI", self.ask_ai_for_editor, ai=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(bar, "Tools ▾", self._toggle_tools_drawer, outline=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(bar, "SQL IN", self.format_editor_sql_in, ghost=True, small=True).pack(side="left", padx=(0, 2))
+        self._btn(bar, "→ Table", self.parse_editor_to_table, ghost=True, small=True).pack(side="left")
 
-        self._btn(bar, "✕  Clear", lambda: self._set_editor_text(""), small=True, ghost=True).pack(side="right")
-        self._btn(bar, "+ Snippet", self.save_editor_as_snippet, small=True, outline=True).pack(side="right", padx=(0, 8))
-        self._btn(bar, "Save .txt", self.save_editor_txt, small=True, outline=True).pack(side="right", padx=(0, 8))
+        self._btn(bar, "Clear", lambda: self._set_editor_text(""), ghost=True, small=True).pack(side="right")
+        self._btn(bar, "Save", self.save_editor_txt, ghost=True, small=True).pack(side="right", padx=(0, 2))
+        self._btn(bar, "+ Snippet", self.save_editor_as_snippet, ghost=True, small=True).pack(side="right", padx=(0, 2))
 
-        # Smart Quick-Actions Bar (hidden until URLs/emails/phones/JSON detected)
-        self.smart_bar = tk.Frame(tab, bg=ACCENT_SOFT, padx=16, pady=8)
+        # Contextual Smart Strip (Question, URL, Email, Phone, JSON)
+        self.smart_bar = tk.Frame(tab, bg=pal["ai_soft"], padx=14, pady=6)
 
-        # Collapsible Cleanup & Presets Drawer
-        self.cleanup_drawer = tk.Frame(tab, bg=BG_SUBTLE, padx=16, pady=12, highlightbackground=BORDER, highlightthickness=1)
+        # Collapsible Cleanup & Transform Drawer
+        self.tools_drawer = tk.Frame(tab, bg=pal["bg_subtle"], padx=12, pady=10, highlightbackground=pal["border"], highlightthickness=1)
 
-        row_preset = tk.Frame(self.cleanup_drawer, bg=BG_SUBTLE)
-        row_preset.pack(fill="x", pady=(0, 8))
-        tk.Label(row_preset, text="Preset:", bg=BG_SUBTLE, fg=FG_SECONDARY, font=(UI_FONT, 8, "bold")).pack(side="left")
-        self.preset_var = tk.StringVar()
-        self.preset_combo = ttk.Combobox(row_preset, textvariable=self.preset_var, state="readonly", width=22)
+        r_pre = tk.Frame(self.tools_drawer, bg=pal["bg_subtle"])
+        r_pre.pack(fill="x", pady=(0, 7))
+        tk.Label(r_pre, text="Preset", bg=pal["bg_subtle"], fg=pal["fg_secondary"], font=(UI_FONT, 8, "bold")).pack(side="left")
+        self.preset_combo = ttk.Combobox(r_pre, textvariable=self.preset_var, state="readonly", width=20)
         self.preset_combo.pack(side="left", padx=8)
-        self._btn(row_preset, "Apply Preset", self._apply_selected_preset, small=True, accent=True).pack(side="left", padx=(0, 6))
-        self._btn(row_preset, "+ Save Preset", self._save_current_preset, small=True, outline=True).pack(side="left")
+        self._btn(r_pre, "Apply", self._apply_selected_preset, accent=True, small=True).pack(side="left", padx=(0, 4))
+        self._btn(r_pre, "+ Save", self._save_current_preset, outline=True, small=True).pack(side="left", padx=(0, 10))
+        for lbl, fn in [
+            ("1-Line", lambda: self._set_editor_text(clean_text(self.get_editor_text(), CleanupOptions(single_line=True)))),
+            ("Unwrap", lambda: self._set_editor_text(clean_text(self.get_editor_text(), CleanupOptions(unwrap_paragraphs=True)))),
+            ("Dedup", lambda: self._set_editor_text(deduplicate_lines(self.get_editor_text()))),
+            ("Sort", lambda: self._set_editor_text(sort_lines(self.get_editor_text()))),
+            ("UPPER", lambda: self._set_editor_text(transform_case(self.get_editor_text(), "upper"))),
+            ("lower", lambda: self._set_editor_text(transform_case(self.get_editor_text(), "lower"))),
+        ]:
+            self._btn(r_pre, lbl, fn, outline=True, small=True).pack(side="left", padx=(0, 4))
 
-        row1 = tk.Frame(self.cleanup_drawer, bg=BG_SUBTLE)
-        row1.pack(fill="x", pady=(0, 8))
-        self.opt_trim = tk.BooleanVar(value=True)
-        self.opt_no_blank = tk.BooleanVar(value=False)
-        self.opt_unwrap = tk.BooleanVar(value=False)
-        self.opt_ascii = tk.BooleanVar(value=False)
+        r_opt = tk.Frame(self.tools_drawer, bg=pal["bg_subtle"])
+        r_opt.pack(fill="x", pady=(0, 7))
         for label, var in [
-            ("Trim Spaces", self.opt_trim),
-            ("No Blank Lines", self.opt_no_blank),
-            ("Unwrap Lines", self.opt_unwrap),
+            ("Trim", self.opt_trim),
+            ("No Blank", self.opt_no_blank),
+            ("Unwrap", self.opt_unwrap),
             ("ASCII Only", self.opt_ascii),
         ]:
             tk.Checkbutton(
-                row1,
+                r_opt,
                 text=label,
                 variable=var,
-                bg=BG_SUBTLE,
-                fg=FG_PRIMARY,
-                selectcolor=BG_CARD,
-                activebackground=BG_SUBTLE,
+                bg=pal["bg_subtle"],
+                fg=pal["fg_primary"],
+                selectcolor=pal["bg_input"],
+                activebackground=pal["bg_subtle"],
                 font=(UI_FONT, 8),
-            ).pack(side="left", padx=(0, 10))
-        self._btn(row1, "Apply Cleanup", self.apply_cleanup_now, small=True, outline=True).pack(side="right")
+            ).pack(side="left", padx=(0, 8))
+        self._btn(r_opt, "Apply Cleanup", self.apply_cleanup_now, outline=True, small=True).pack(side="right")
 
-        row2 = tk.Frame(self.cleanup_drawer, bg=BG_SUBTLE)
-        row2.pack(fill="x", pady=(0, 8))
-        for label, fn in [
-            ("Deduplicate", lambda: self._set_editor_text(deduplicate_lines(self.get_editor_text()))),
-            ("Sort A-Z", lambda: self._set_editor_text(sort_lines(self.get_editor_text()))),
-            ("UPPER", lambda: self._set_editor_text(transform_case(self.get_editor_text(), "upper"))),
-            ("lower", lambda: self._set_editor_text(transform_case(self.get_editor_text(), "lower"))),
-            ("Title Case", lambda: self._set_editor_text(transform_case(self.get_editor_text(), "title"))),
-        ]:
-            self._btn(row2, label, fn, small=True, outline=True).pack(side="left", padx=(0, 6))
-
-        row3 = tk.Frame(self.cleanup_drawer, bg=BG_SUBTLE)
-        row3.pack(fill="x")
-        tk.Label(row3, text="Find:", bg=BG_SUBTLE, fg=FG_SECONDARY, font=(UI_FONT, 8, "bold")).pack(side="left")
-        self.find_entry = tk.Entry(row3, bg=BG_CARD, fg=FG_PRIMARY, insertbackground=ACCENT, relief="flat", width=18, highlightbackground=BORDER, highlightthickness=1)
-        self.find_entry.pack(side="left", padx=8, ipady=3)
-        tk.Label(row3, text="Replace:", bg=BG_SUBTLE, fg=FG_SECONDARY, font=(UI_FONT, 8, "bold")).pack(side="left")
-        self.replace_entry = tk.Entry(row3, bg=BG_CARD, fg=FG_PRIMARY, insertbackground=ACCENT, relief="flat", width=18, highlightbackground=BORDER, highlightthickness=1)
-        self.replace_entry.pack(side="left", padx=8, ipady=3)
-        self.regex_var = tk.BooleanVar(value=False)
+        r_find = tk.Frame(self.tools_drawer, bg=pal["bg_subtle"])
+        r_find.pack(fill="x")
+        tk.Label(r_find, text="Find", bg=pal["bg_subtle"], fg=pal["fg_secondary"], font=(UI_FONT, 8, "bold")).pack(side="left")
+        self.find_entry = tk.Entry(
+            r_find,
+            bg=pal["bg_input"],
+            fg=pal["fg_primary"],
+            insertbackground=pal["accent"],
+            relief="flat",
+            width=18,
+            highlightbackground=pal["border"],
+            highlightthickness=1,
+            font=(UI_FONT, 8),
+        )
+        self.find_entry.pack(side="left", padx=6, ipady=3)
+        tk.Label(r_find, text="Replace", bg=pal["bg_subtle"], fg=pal["fg_secondary"], font=(UI_FONT, 8, "bold")).pack(side="left")
+        self.replace_entry = tk.Entry(
+            r_find,
+            bg=pal["bg_input"],
+            fg=pal["fg_primary"],
+            insertbackground=pal["accent"],
+            relief="flat",
+            width=18,
+            highlightbackground=pal["border"],
+            highlightthickness=1,
+            font=(UI_FONT, 8),
+        )
+        self.replace_entry.pack(side="left", padx=6, ipady=3)
         tk.Checkbutton(
-            row3,
+            r_find,
             text="Regex",
             variable=self.regex_var,
-            bg=BG_SUBTLE,
-            fg=FG_SECONDARY,
-            selectcolor=BG_CARD,
-            activebackground=BG_SUBTLE,
+            bg=pal["bg_subtle"],
+            fg=pal["fg_secondary"],
+            selectcolor=pal["bg_input"],
+            activebackground=pal["bg_subtle"],
             font=(UI_FONT, 8),
-        ).pack(side="left", padx=6)
-        self._btn(row3, "Replace All", self._run_find_replace, small=True, outline=True).pack(side="left", padx=6)
+        ).pack(side="left", padx=4)
+        self._btn(r_find, "Replace All", self._run_find_replace, outline=True, small=True).pack(side="left", padx=4)
 
-        tk.Frame(tab, height=1, bg=BORDER).pack(fill="x")
+        self.editor_wrap = tk.Frame(tab, bg=pal["bg_surface"])
+        self.editor_wrap.pack(fill="both", expand=True)
+
+        tk.Frame(self.editor_wrap, height=1, bg=pal["border"]).pack(fill="x")
 
         self.editor = tk.Text(
-            tab,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            insertbackground=ACCENT,
-            selectbackground=ACCENT_SOFT,
-            selectforeground=FG_PRIMARY,
+            self.editor_wrap,
+            bg=pal["bg_surface"],
+            fg=pal["fg_primary"],
+            insertbackground=pal["accent"],
+            selectbackground=pal["accent_soft"],
+            selectforeground=pal["fg_primary"],
             font=(MONO_FONT, 11),
             wrap="word",
             relief="flat",
             padx=20,
             pady=16,
             undo=True,
+            spacing1=2,
+            spacing3=2,
         )
-        scroll = tk.Scrollbar(tab, command=self.editor.yview, bg=BG_CARD, troughcolor=BG_APP, relief="flat")
+        scroll = tk.Scrollbar(self.editor_wrap, command=self.editor.yview, bg=pal["bg_surface"], troughcolor=pal["bg_app"], relief="flat")
         self.editor.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.editor.pack(fill="both", expand=True)
         self.editor.bind("<KeyRelease>", lambda _e: self._on_editor_change())
 
     def _build_table_tab(self) -> None:
-        tab = tk.Frame(self.view_container, bg=BG_CARD)
+        pal = self.pal
+        tab = tk.Frame(self.view_container, bg=pal["bg_surface"])
         self.views["table"] = tab
 
-        bar = tk.Frame(tab, bg=BG_CARD, padx=16, pady=10)
+        bar = tk.Frame(tab, bg=pal["bg_surface"], padx=14, pady=8)
         bar.pack(fill="x")
-        self._btn(bar, "⎘  Copy TSV", self.copy_table_tsv, small=True, accent=True).pack(side="left", padx=(0, 6))
-        self._btn(bar, "Parse OCR", self.parse_last_ocr_as_table, small=True, outline=True).pack(side="left", padx=(0, 6))
-        self._btn(bar, "+ Row", self._table_add_row, small=True, ghost=True).pack(side="left", padx=(0, 2))
-        self._btn(bar, "+ Col", self._table_add_col, small=True, ghost=True).pack(side="left", padx=(0, 2))
-        self._btn(bar, "Del Row", self._table_del_row, small=True, ghost=True).pack(side="left")
-        self._btn(bar, "Export CSV", self.export_table_csv, small=True, outline=True).pack(side="right")
+        self._btn(bar, "⎘ Copy TSV", self.copy_table_tsv, accent=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(bar, "Parse OCR", self.parse_last_ocr_as_table, outline=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(bar, "+ Row", self._table_add_row, ghost=True, small=True).pack(side="left", padx=(0, 2))
+        self._btn(bar, "+ Col", self._table_add_col, ghost=True, small=True).pack(side="left", padx=(0, 2))
+        self._btn(bar, "Del Row", self._table_del_row, ghost=True, small=True).pack(side="left")
+        self._btn(bar, "Export CSV", self.export_table_csv, outline=True, small=True).pack(side="right")
 
-        export_bar = tk.Frame(tab, bg=BG_SUBTLE, padx=16, pady=8)
+        export_bar = tk.Frame(tab, bg=pal["bg_subtle"], padx=14, pady=6)
         export_bar.pack(fill="x")
-        tk.Label(export_bar, text="Data Export:", bg=BG_SUBTLE, fg=FG_MUTED, font=(UI_FONT, 8, "bold")).pack(side="left", padx=(0, 8))
-        self._btn(export_bar, "SQL CTE", self.copy_table_sql, small=True, outline=True).pack(side="left", padx=(0, 6))
-        self._btn(export_bar, "DDL", self.copy_table_ddl, small=True, outline=True).pack(side="left", padx=(0, 6))
-        self._btn(export_bar, "Pandas", self.copy_table_pandas, small=True, outline=True).pack(side="left", padx=(0, 6))
-        self._btn(export_bar, "Polars", self.copy_table_polars, small=True, outline=True).pack(side="left", padx=(0, 6))
-        self._btn(export_bar, "JSON", self.copy_table_json, small=True, outline=True).pack(side="left", padx=(0, 6))
-        self._btn(export_bar, "Markdown", self.copy_table_markdown, small=True, outline=True).pack(side="left")
+        tk.Label(export_bar, text="Export:", bg=pal["bg_subtle"], fg=pal["fg_muted"], font=(UI_FONT, 8, "bold")).pack(side="left", padx=(0, 6))
+        for lbl, fn in [
+            ("SQL CTE", self.copy_table_sql),
+            ("DDL", self.copy_table_ddl),
+            ("Pandas", self.copy_table_pandas),
+            ("Polars", self.copy_table_polars),
+            ("JSON", self.copy_table_json),
+            ("Markdown", self.copy_table_markdown),
+        ]:
+            self._btn(export_bar, lbl, fn, outline=True, small=True).pack(side="left", padx=(0, 5))
 
-        tk.Frame(tab, height=1, bg=BORDER).pack(fill="x")
+        tk.Frame(tab, height=1, bg=pal["border"]).pack(fill="x")
 
-        tree_wrap = tk.Frame(tab, bg=BG_CARD, padx=16, pady=16)
+        tree_wrap = tk.Frame(tab, bg=pal["bg_surface"], padx=12, pady=12)
         tree_wrap.pack(fill="both", expand=True)
         self.table_tree = ttk.Treeview(tree_wrap, show="headings")
         yscroll = tk.Scrollbar(tree_wrap, orient="vertical", command=self.table_tree.yview)
@@ -948,53 +1540,165 @@ class TextGrabberApp(tk.Tk):
         self.table_tree.bind("<Double-1>", self._on_table_double_click)
 
     def _build_history_tab(self) -> None:
-        tab = tk.Frame(self.view_container, bg=BG_CARD)
+        pal = self.pal
+        tab = tk.Frame(self.view_container, bg=pal["bg_surface"])
         self.views["history"] = tab
 
-        h_hdr = tk.Frame(tab, bg=BG_CARD, padx=16, pady=12)
+        search_bar = tk.Frame(tab, bg=pal["bg_surface"], padx=14, pady=8)
+        search_bar.pack(fill="x")
+        tk.Label(search_bar, text="Filter:", bg=pal["bg_surface"], fg=pal["fg_muted"], font=(UI_FONT, 8, "bold")).pack(side="left", padx=(0, 6))
+        filter_entry = tk.Entry(
+            search_bar,
+            textvariable=self.history_filter_var,
+            bg=pal["bg_input"],
+            fg=pal["fg_primary"],
+            insertbackground=pal["accent"],
+            relief="flat",
+            font=(UI_FONT, 9),
+            highlightbackground=pal["border"],
+            highlightthickness=1,
+        )
+        filter_entry.pack(side="left", fill="x", expand=True, ipady=3)
+        filter_entry.bind("<KeyRelease>", lambda _e: self._refresh_history_and_snippets())
+
+        h_hdr = tk.Frame(tab, bg=pal["bg_surface"], padx=14, pady=4)
         h_hdr.pack(fill="x")
-        tk.Label(h_hdr, text="Recent Grabs", bg=BG_CARD, fg=FG_PRIMARY, font=(UI_FONT, 10, "bold")).pack(side="left")
-        self._btn(h_hdr, "Clear", self._clear_history, small=True, ghost=True).pack(side="right")
+        tk.Label(h_hdr, text="Recent Grabs", bg=pal["bg_surface"], fg=pal["fg_primary"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        self._btn(h_hdr, "Clear", self._clear_history, ghost=True, small=True).pack(side="right")
 
         self.history_list = tk.Listbox(
             tab,
-            bg=BG_APP,
-            fg=FG_PRIMARY,
-            selectbackground=ACCENT_SOFT,
-            selectforeground=ACCENT,
+            bg=pal["bg_app"],
+            fg=pal["fg_primary"],
+            selectbackground=pal["accent_soft"],
+            selectforeground=pal["accent"],
             relief="flat",
-            height=10,
+            height=9,
             font=(UI_FONT, 9),
             bd=0,
             highlightthickness=1,
-            highlightbackground=BORDER,
+            highlightbackground=pal["border"],
         )
-        self.history_list.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        self.history_list.pack(fill="both", expand=True, padx=14, pady=(0, 12))
         self.history_list.bind("<<ListboxSelect>>", self._on_history_select)
         self.history_list.bind("<Double-1>", self._on_history_double_click)
 
-        s_hdr = tk.Frame(tab, bg=BG_CARD, padx=16, pady=8)
+        s_hdr = tk.Frame(tab, bg=pal["bg_surface"], padx=14, pady=4)
         s_hdr.pack(fill="x")
-        tk.Label(s_hdr, text="Snippets", bg=BG_CARD, fg=FG_PRIMARY, font=(UI_FONT, 10, "bold")).pack(side="left")
-        self._btn(s_hdr, "Delete", self._delete_snippet, small=True, ghost=True).pack(side="right")
-        self._btn(s_hdr, "+ New", self.save_editor_as_snippet, small=True, outline=True).pack(side="right", padx=(0, 8))
+        tk.Label(s_hdr, text="Snippets", bg=pal["bg_surface"], fg=pal["fg_primary"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        self._btn(s_hdr, "Delete", self._delete_snippet, ghost=True, small=True).pack(side="right")
+        self._btn(s_hdr, "+ New", self.save_editor_as_snippet, outline=True, small=True).pack(side="right", padx=(0, 6))
 
         self.snippet_list = tk.Listbox(
             tab,
-            bg=BG_APP,
-            fg=FG_PRIMARY,
-            selectbackground=ACCENT_SOFT,
-            selectforeground=ACCENT,
+            bg=pal["bg_app"],
+            fg=pal["fg_primary"],
+            selectbackground=pal["accent_soft"],
+            selectforeground=pal["accent"],
             relief="flat",
-            height=8,
+            height=7,
             font=(UI_FONT, 9),
             bd=0,
             highlightthickness=1,
-            highlightbackground=BORDER,
+            highlightbackground=pal["border"],
         )
-        self.snippet_list.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        self.snippet_list.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.snippet_list.bind("<<ListboxSelect>>", self._on_snippet_select)
         self.snippet_list.bind("<Double-1>", self._on_snippet_double_click)
+
+    def _build_ai_pane(self) -> None:
+        pal = self.pal
+
+        hdr = tk.Frame(self.ai_frame, bg=pal["bg_surface"], padx=12, pady=8)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="✦ AI Assistant", bg=pal["bg_surface"], fg=pal["ai"], font=(UI_FONT, 9, "bold")).pack(side="left")
+        self.ai_model_chip = tk.Label(hdr, text="", bg=pal["ai_soft"], fg=pal["ai"], font=(UI_FONT, 7, "bold"), padx=6, pady=2)
+        self.ai_model_chip.pack(side="left", padx=8)
+        self._btn(hdr, "✕", self._toggle_ai_panel, ghost=True, small=True).pack(side="right")
+        self._btn(hdr, "⚙", lambda: self.open_settings("ai"), ghost=True, small=True).pack(side="right", padx=(0, 2))
+
+        tk.Frame(self.ai_frame, height=1, bg=pal["border"]).pack(fill="x")
+
+        # Quick action chips
+        quick = tk.Frame(self.ai_frame, bg=pal["bg_subtle"], padx=10, pady=6)
+        quick.pack(fill="x")
+        for lbl, instr in [
+            ("Answer", ""),
+            ("Explain", "Explain this clearly and concisely."),
+            ("Summarize", "Summarize the key points concisely."),
+            ("Translate", "Translate naturally between Indonesian and English."),
+        ]:
+            self._btn(quick, lbl, lambda ins=instr: self.ask_ai_for_editor(ins), outline=True, small=True).pack(side="left", padx=(0, 4))
+
+        # Unconfigured prompt banner (shown when API not configured)
+        self.ai_setup_banner = tk.Frame(self.ai_frame, bg=pal["ai_soft"], padx=14, pady=12)
+        tk.Label(
+            self.ai_setup_banner,
+            text="Configure your AI Base API URL & API Key to automatically answer grabbed questions.",
+            bg=pal["ai_soft"],
+            fg=pal["fg_primary"],
+            font=(UI_FONT, 8),
+            wraplength=310,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+        self._btn(self.ai_setup_banner, "⚙ Configure AI API", lambda: self.open_settings("ai"), ai=True, small=True).pack(anchor="w")
+
+        # AI Response area
+        resp_wrap = tk.Frame(self.ai_frame, bg=pal["bg_surface"])
+        resp_wrap.pack(fill="both", expand=True)
+
+        self.ai_output = tk.Text(
+            resp_wrap,
+            bg=pal["bg_surface"],
+            fg=pal["fg_primary"],
+            font=(UI_FONT, 10),
+            wrap="word",
+            relief="flat",
+            padx=14,
+            pady=12,
+            spacing1=2,
+            spacing3=3,
+            state="disabled",
+        )
+        self.ai_output.tag_configure("h1", font=(UI_FONT, 11, "bold"), foreground=pal["fg_primary"], spacing1=6, spacing3=4)
+        self.ai_output.tag_configure("h2", font=(UI_FONT, 10, "bold"), foreground=pal["ai"], spacing1=4, spacing3=2)
+        self.ai_output.tag_configure("bold", font=(UI_FONT, 10, "bold"), foreground=pal["fg_primary"])
+        self.ai_output.tag_configure("inline_code", font=(MONO_FONT, 9), background=pal["code_bg"], foreground=pal["ai"])
+        self.ai_output.tag_configure("code_block", font=(MONO_FONT, 9), background=pal["code_bg"], foreground=pal["fg_primary"], lmargin1=8, lmargin2=8)
+        self.ai_output.tag_configure("muted", foreground=pal["fg_muted"], font=(UI_FONT, 9))
+        self.ai_output.tag_configure("error", foreground=pal["danger"], font=(UI_FONT, 9))
+
+        ai_scroll = tk.Scrollbar(resp_wrap, command=self.ai_output.yview, bg=pal["bg_surface"], troughcolor=pal["bg_app"], relief="flat")
+        self.ai_output.configure(yscrollcommand=ai_scroll.set)
+        ai_scroll.pack(side="right", fill="y")
+        self.ai_output.pack(fill="both", expand=True)
+
+        # Response Actions Bar
+        tk.Frame(self.ai_frame, height=1, bg=pal["border"]).pack(fill="x")
+        act = tk.Frame(self.ai_frame, bg=pal["bg_surface"], padx=10, pady=6)
+        act.pack(fill="x")
+        self._btn(act, "⎘ Copy Answer", self._copy_ai_answer, outline=True, small=True).pack(side="left", padx=(0, 4))
+        self._btn(act, "← Editor", self._replace_editor_with_ai, ghost=True, small=True).pack(side="left", padx=(0, 4))
+        self._btn(act, "+ Append", self._append_ai_to_editor, ghost=True, small=True).pack(side="left")
+
+        # Follow-up Prompt Input
+        prompt_bar = tk.Frame(self.ai_frame, bg=pal["bg_subtle"], padx=10, pady=8)
+        prompt_bar.pack(fill="x", side="bottom")
+        tk.Label(prompt_bar, text="Follow-up:", bg=pal["bg_subtle"], fg=pal["fg_muted"], font=(UI_FONT, 8)).pack(side="left", padx=(0, 6))
+        self.ai_prompt_entry = tk.Entry(
+            prompt_bar,
+            bg=pal["bg_input"],
+            fg=pal["fg_primary"],
+            insertbackground=pal["ai"],
+            relief="flat",
+            font=(UI_FONT, 9),
+            highlightbackground=pal["border"],
+            highlightcolor=pal["ai"],
+            highlightthickness=1,
+        )
+        self.ai_prompt_entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
+        self.ai_prompt_entry.bind("<Return>", lambda _e: self._send_custom_ai_prompt())
+        self._btn(prompt_bar, "Ask ↵", self._send_custom_ai_prompt, ai=True, small=True).pack(side="right")
 
     def _btn(
         self,
@@ -1002,24 +1706,29 @@ class TextGrabberApp(tk.Tk):
         text: str,
         command: Any,
         accent: bool = False,
+        ai: bool = False,
         small: bool = False,
         ghost: bool = False,
         outline: bool = False,
     ) -> tk.Button:
+        pal = self.pal
         if accent:
-            bg, fg, hover_bg = ACCENT, "#FFFFFF", ACCENT_HOVER
-            border_color, border_w = ACCENT, 0
+            bg, fg, hover_bg = pal["accent"], "#FFFFFF", pal["accent_hover"]
+            border_color, border_w = pal["accent"], 0
+        elif ai:
+            bg, fg, hover_bg = pal["ai_soft"], pal["ai"], pal["bg_hover"]
+            border_color, border_w = pal["border"], 1
         elif ghost:
-            bg, fg, hover_bg = parent.cget("bg"), FG_SECONDARY, BG_SUBTLE
+            bg, fg, hover_bg = parent.cget("bg"), pal["fg_secondary"], pal["bg_subtle"]
             border_color, border_w = bg, 0
         elif outline:
-            bg, fg, hover_bg = BG_CARD, FG_PRIMARY, BG_SUBTLE
-            border_color, border_w = BORDER, 1
+            bg, fg, hover_bg = pal["bg_surface"], pal["fg_primary"], pal["bg_subtle"]
+            border_color, border_w = pal["border"], 1
         else:
-            bg, fg, hover_bg = BG_SUBTLE, FG_PRIMARY, BG_HOVER
-            border_color, border_w = BORDER, 0
+            bg, fg, hover_bg = pal["bg_subtle"], pal["fg_primary"], pal["bg_hover"]
+            border_color, border_w = pal["border"], 0
 
-        font = (UI_FONT, 8 if small else 9, "bold" if accent else "normal")
+        font = (UI_FONT, 8 if small else 9, "bold" if (accent or ai) else "normal")
         btn = tk.Button(
             parent,
             text=text,
@@ -1027,33 +1736,258 @@ class TextGrabberApp(tk.Tk):
             bg=bg,
             fg=fg,
             activebackground=hover_bg,
-            activeforeground=FG_PRIMARY if not accent else "#FFFFFF",
+            activeforeground="#FFFFFF" if accent else pal["fg_primary"],
             relief="flat",
             bd=0,
             highlightbackground=border_color,
             highlightthickness=border_w,
-            padx=12 if small else 14,
-            pady=5 if small else 7,
+            padx=9 if small else 12,
+            pady=4 if small else 6,
             font=font,
             cursor="hand2",
         )
-        btn.bind("<Enter>", lambda _e: btn.config(bg=hover_bg))
-        btn.bind("<Leave>", lambda _e: btn.config(bg=bg))
+        btn._base_bg = bg  # type: ignore[attr-defined]
+        btn._hover_bg = hover_bg  # type: ignore[attr-defined]
+        btn.bind("<Enter>", lambda _e, b=btn: b.config(bg=b._hover_bg))
+        btn.bind("<Leave>", lambda _e, b=btn: b.config(bg=b._base_bg))
         return btn
+
+    # --- Settings, Theme & Layout Toggles ---
+    def open_settings(self, initial_tab: str = "ai") -> None:
+        SettingsDialog(self, initial_tab=initial_tab)
+
+    def apply_settings(self, updates: dict[str, Any]) -> None:
+        prev_theme = self.theme_name
+        self.store.update_settings(updates)
+        self.auto_copy_var.set(bool(self.store.settings.get("auto_copy", True)))
+        if updates.get("ocr_language"):
+            self.lang_var.set(str(updates["ocr_language"]))
+
+        if self.theme_name != prev_theme:
+            self._build_ui()
+        else:
+            self._refresh_ai_indicators()
+            self._refresh_ai_view()
+            self._update_smart_actions()
+        self.status_var.set("Settings saved.")
+
+    def _toggle_theme(self) -> None:
+        new_theme = "light" if self.is_dark else "dark"
+        self.store.update_settings({"theme": new_theme})
+        self._build_ui()
+        self.status_var.set(f"Theme: {new_theme.title()}")
+
+    def _refresh_ai_indicators(self) -> None:
+        pal = self.pal
+        configured = is_ai_configured(self.store.settings)
+        model = str(self.store.settings.get("ai_model") or "").strip()
+        if configured:
+            self.ai_toggle_btn.config(text="● AI", fg=pal["ai"])
+            self.ai_model_chip.config(text=model or "Ready", bg=pal["ai_soft"], fg=pal["ai"])
+            auto_txt = "Auto-Q" if self.store.settings.get("ai_auto_answer", True) else "Manual"
+            self.ai_badge_label.config(text=f"✦ AI: {model} ({auto_txt})", fg=pal["ai"])
+        else:
+            self.ai_toggle_btn.config(text="✦ AI", fg=pal["fg_secondary"])
+            self.ai_model_chip.config(text="Not set", bg=pal["bg_subtle"], fg=pal["fg_muted"])
+            self.ai_badge_label.config(text="✦ AI: Off (Setup)", fg=pal["fg_muted"])
+
+        self.lang_badge_label.config(
+            text=f"OCR: {self.lang_var.get()}  •  Auto-Copy: {'On' if self.auto_copy_var.get() else 'Off'}"
+        )
+
+    def _refresh_ai_view(self) -> None:
+        configured = is_ai_configured(self.store.settings)
+        if not configured:
+            if not self.ai_setup_banner.winfo_ismapped():
+                self.ai_setup_banner.pack(fill="x", before=self.ai_output.master)
+        else:
+            self.ai_setup_banner.pack_forget()
+
+        if self._last_ai_answer:
+            render_markdown_to_text(self.ai_output, self._last_ai_answer)
+        elif not self._ai_busy:
+            self.ai_output.configure(state="normal")
+            self.ai_output.delete("1.0", "end")
+            msg = (
+                "Grab a question from your screen or click Ask AI.\n\n"
+                "When auto-answer is enabled, questions & multiple-choice options are answered automatically."
+                if configured
+                else "Set your Base API URL, API Key, and Model in Settings (⚙) to enable AI answers."
+            )
+            self.ai_output.insert("1.0", msg, ("muted",))
+            self.ai_output.configure(state="disabled")
+
+    def _switch_view(self, key: str) -> None:
+        self._active_view = key
+        pal = self.pal
+        for k, frame in self.views.items():
+            if k == key:
+                frame.pack(fill="both", expand=True)
+                self._nav_buttons[k].config(bg=pal["accent_soft"], fg=pal["accent"])
+            else:
+                frame.pack_forget()
+                self._nav_buttons[k].config(bg=pal["bg_surface"], fg=pal["fg_secondary"])
+
+    def _set_mode(self, mode: str) -> None:
+        self.mode_var.set(mode)
+        pal = self.pal
+        for val, btn in self._mode_buttons.items():
+            if val == mode:
+                btn.config(bg=pal["bg_surface"], fg=pal["accent"])
+            else:
+                btn.config(bg=pal["bg_subtle"], fg=pal["fg_secondary"])
+
+    def _toggle_preview(self) -> None:
+        if self._preview_visible:
+            self.paned.forget(self.left_frame)
+            self._preview_visible = False
+        else:
+            self.paned.add(self.left_frame, before=self.center_frame, width=340, minsize=240)
+            self._preview_visible = True
+            self.after(20, self._render_preview)
+
+    def _show_ai_panel(self) -> None:
+        if not self._ai_panel_visible:
+            self.paned.add(self.ai_frame, after=self.center_frame, width=370, minsize=280)
+            self._ai_panel_visible = True
+            self._refresh_ai_view()
+
+    def _toggle_ai_panel(self) -> None:
+        if self._ai_panel_visible:
+            self.paned.forget(self.ai_frame)
+            self._ai_panel_visible = False
+        else:
+            self._show_ai_panel()
+
+    def _toggle_tools_drawer(self) -> None:
+        if self._tools_visible:
+            self.tools_drawer.pack_forget()
+            self._tools_visible = False
+        else:
+            self.tools_drawer.pack(fill="x", before=self.editor_wrap, padx=14, pady=(0, 8))
+            self._tools_visible = True
+
+    # --- AI Execution ---
+    def ask_ai_for_editor(self, instruction: str = "") -> None:
+        text = self.get_editor_text().strip()
+        if not is_ai_configured(self.store.settings):
+            self._show_ai_panel()
+            self.open_settings("ai")
+            return
+        if not text:
+            self._show_ai_panel()
+            self.status_var.set("Grab or enter some text first before asking AI.")
+            return
+        self._show_ai_panel()
+        self._run_ai_async(text, instruction=instruction, is_auto=False)
+
+    def _send_custom_ai_prompt(self) -> None:
+        prompt = self.ai_prompt_entry.get().strip()
+        if not prompt:
+            self.ask_ai_for_editor()
+            return
+        self.ai_prompt_entry.delete(0, "end")
+        text = self.get_editor_text().strip()
+        if not is_ai_configured(self.store.settings):
+            self.open_settings("ai")
+            return
+        self._show_ai_panel()
+        if text:
+            self._run_ai_async(text, instruction=prompt, is_auto=False)
+        else:
+            self._run_ai_async(prompt, instruction="", is_auto=False)
+
+    def _run_ai_async(self, text: str, instruction: str = "", is_auto: bool = False) -> None:
+        settings_copy = dict(self.store.settings)
+        self._ai_busy = True
+        self._ai_request_seq += 1
+        req_id = self._ai_request_seq
+        model = str(settings_copy.get("ai_model") or "")
+
+        self.status_var.set(f"✦ Asking AI ({model})...")
+        self.ai_output.configure(state="normal")
+        self.ai_output.delete("1.0", "end")
+        self.ai_output.insert("1.0", f"Thinking with {model}...", ("muted",))
+        self.ai_output.configure(state="disabled")
+
+        def worker() -> None:
+            try:
+                res = ask_ai(text, settings_copy, user_instruction=instruction)
+                self.after(0, lambda: self._on_ai_complete(req_id, res, None, is_auto))
+            except Exception as exc:
+                self.after(0, lambda err=str(exc): self._on_ai_complete(req_id, None, err, is_auto))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_ai_complete(
+        self,
+        req_id: int,
+        result: dict[str, Any] | None,
+        error: str | None,
+        is_auto: bool,
+    ) -> None:
+        if req_id != self._ai_request_seq:
+            return
+        self._ai_busy = False
+        if error or result is None:
+            self.ai_output.configure(state="normal")
+            self.ai_output.delete("1.0", "end")
+            self.ai_output.insert("1.0", f"AI Error:\n{error or 'Unknown error'}", ("error",))
+            self.ai_output.configure(state="disabled")
+            self.status_var.set(f"AI error: {error}")
+            return
+
+        answer = result["answer"]
+        model = result.get("model") or str(self.store.settings.get("ai_model") or "")
+        self._last_ai_answer = answer
+        self._last_ai_model = model
+        render_markdown_to_text(self.ai_output, answer)
+        self.ai_model_chip.config(text=model)
+
+        copied_note = ""
+        if self.store.settings.get("ai_copy_answer", False):
+            self._copy_text(answer)
+            copied_note = " & copied"
+
+        self.status_var.set(f"✦ AI answered ({model}){copied_note}.")
+
+        # If window stayed hidden (hotkey grab / silent mode), show a compact toast with the answer preview
+        window_hidden = self.state() == "withdrawn" or self._silent_mode
+        if is_auto and window_hidden:
+            compact = " ".join(answer.replace("**", "").split())[:220]
+            self.tray.show_toast("Text Grabber • AI Answer", compact)
+
+    def _copy_ai_answer(self) -> None:
+        if self._last_ai_answer:
+            self._copy_text(self._last_ai_answer)
+            self.status_var.set("AI answer copied to clipboard.")
+
+    def _replace_editor_with_ai(self) -> None:
+        if self._last_ai_answer:
+            self._set_editor_text(self._last_ai_answer)
+            self.status_var.set("Replaced editor with AI answer.")
+
+    def _append_ai_to_editor(self) -> None:
+        if self._last_ai_answer:
+            cur = self.get_editor_text().rstrip()
+            combined = f"{cur}\n\n--- AI Answer ---\n{self._last_ai_answer}" if cur else self._last_ai_answer
+            self._set_editor_text(combined)
+            self.status_var.set("Appended AI answer to editor.")
 
     # --- Tray & Silent Mode ---
     def _toggle_silent_mode(self) -> None:
         self._silent_mode = not self._silent_mode
+        pal = self.pal
         if self._silent_mode:
-            self.silent_btn.config(text="●  Silent: On", bg=ACCENT_SOFT, fg=ACCENT)
-            self.status_var.set("Silent Mode aktif — hasil grab langsung ke clipboard & notifikasi.")
+            self.silent_btn.config(text="● Silent", fg=pal["accent"])
+            self.status_var.set("Silent Mode active — grabs go directly to clipboard & toast.")
         else:
-            self.silent_btn.config(text="◔  Silent: Off", bg=BG_CARD, fg=FG_PRIMARY)
-            self.status_var.set("Silent Mode nonaktif.")
+            self.silent_btn.config(text="◔ Silent", fg=pal["fg_secondary"])
+            self.status_var.set("Silent Mode disabled.")
 
     def _minimize_to_tray(self) -> None:
         self.withdraw()
-        self.tray.show_toast("Text Grabber", "Berjalan di System Tray. Tekan Ctrl+Shift+G untuk grab layar.")
+        self.tray.show_toast("Text Grabber", f"Running in System Tray. Press {self._hotkey_summary}")
 
     def _restore_from_tray(self) -> None:
         self.deiconify()
@@ -1066,24 +2000,6 @@ class TextGrabberApp(tk.Tk):
         self.tray.stop()
         self.destroy()
 
-    def _toggle_preview(self) -> None:
-        if self._preview_visible:
-            self.paned.forget(self.left_frame)
-            self._preview_visible = False
-            self.toggle_preview_btn.config(text="◧  Show Preview")
-        else:
-            self.paned.add(self.left_frame, before=self.right_frame, width=420)
-            self._preview_visible = True
-            self.toggle_preview_btn.config(text="◧  Hide Preview")
-
-    def _toggle_cleanup_drawer(self) -> None:
-        if self._cleanup_visible:
-            self.cleanup_drawer.pack_forget()
-            self._cleanup_visible = False
-        else:
-            self.cleanup_drawer.pack(fill="x", before=self.editor, padx=16, pady=(0, 8))
-            self._cleanup_visible = True
-
     def install_windows_shortcut(self) -> None:
         if not os.path.exists(INSTALL_PS1):
             messagebox.showerror("Installer", f"Missing {INSTALL_PS1}")
@@ -1095,15 +2011,15 @@ class TextGrabberApp(tk.Tk):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0:
-            self.status_var.set("Shortcut Desktop & Start Menu terpasang (Ctrl+Alt+T).")
+            self.status_var.set("Desktop & Start Menu shortcuts installed (Ctrl+Alt+T).")
             messagebox.showinfo(
                 "Shortcut Installed",
-                "Shortcut Text Grabber terpasang di Desktop & Start Menu!\n\nTekan Ctrl+Alt+T kapan saja di Windows untuk membuka.",
+                "Text Grabber shortcut installed on Desktop & Start Menu!\n\nPress Ctrl+Alt+T anytime in Windows to open.",
             )
         else:
-            messagebox.showerror("Install Error", proc.stderr or "Gagal membuat shortcut.")
+            messagebox.showerror("Install Error", proc.stderr or "Failed to create shortcut.")
 
-    # --- Global Hotkeys (Ctrl+Alt+G / Ctrl+Shift+G, Ctrl+Alt+F / Ctrl+Shift+F) ---
+    # --- Global Hotkeys ---
     def _start_global_hotkey_listener(self) -> None:
         def worker() -> None:
             user32 = ctypes.windll.user32
@@ -1127,7 +2043,8 @@ class TextGrabberApp(tk.Tk):
 
             grab_str = " / ".join(grab_labels) or "unavailable"
             frame_str = " / ".join(frame_labels) or "unavailable"
-            self.after(0, lambda: self.status_var.set(f"Global Hotkey aktif: {grab_str} (Grab)  •  {frame_str} (Frame)"))
+            self._hotkey_summary = f"{grab_str} Grab  •  {frame_str} Frame"
+            self.after(0, lambda: self.status_var.set(f"Ready  •  {self._hotkey_summary}"))
 
             msg = wintypes.MSG()
             try:
@@ -1150,15 +2067,14 @@ class TextGrabberApp(tk.Tk):
     def start_fullscreen_grab(self) -> None:
         self._was_visible_before_grab = self.state() != "withdrawn"
         self.withdraw()
-        self.after(160, self._launch_overlay)
+        self.after(150, self._launch_overlay)
 
     def _launch_overlay(self) -> None:
         bounds = get_virtual_screen_bounds()
         screenshot = ImageGrab.grab(all_screens=True)
 
         def on_capture(cropped: Image.Image) -> None:
-            # Restore window only if it was visible BEFORE the grab.
-            # Hotkey grab while app is hidden → stay hidden, result to clipboard.
+            # Stay hidden if grabbed via hotkey while minimized/tray or in Silent Mode.
             if getattr(self, "_was_visible_before_grab", False) and not self._silent_mode:
                 self.deiconify()
                 self.lift()
@@ -1170,9 +2086,9 @@ class TextGrabberApp(tk.Tk):
             if getattr(self, "_was_visible_before_grab", False) and not self._silent_mode:
                 self.deiconify()
                 self.lift()
-            self.status_var.set("Grab dibatalkan.")
+            self.status_var.set("Grab cancelled.")
 
-        RegionOverlay(self, screenshot, bounds, self.mode_var.get(), on_capture, on_cancel)
+        RegionOverlay(self, screenshot, bounds, self.mode_var.get(), on_capture, on_cancel, palette=self.pal)
 
     def open_grab_frame(self) -> None:
         if self._grab_frame and self._grab_frame.winfo_exists():
@@ -1200,7 +2116,7 @@ class TextGrabberApp(tk.Tk):
 
             threading.Thread(target=worker, daemon=True).start()
 
-        self._grab_frame = GrabFrameWindow(self, on_grab, on_watch)
+        self._grab_frame = GrabFrameWindow(self, on_grab, on_watch, palette=self.pal, dark=self.is_dark)
 
     def _append_watch_lines(self, lines: list[str]) -> None:
         current = self.get_editor_text()
@@ -1209,7 +2125,7 @@ class TextGrabberApp(tk.Tk):
         self._set_editor_text(new_text)
         if self.auto_copy_var.get():
             self._copy_text(new_text)
-        self.status_var.set(f"Live Watch: +{len(lines)} baris baru.")
+        self.status_var.set(f"Live Watch: +{len(lines)} new lines.")
 
     def open_file_dialog(self) -> None:
         path = filedialog.askopenfilename(
@@ -1229,9 +2145,11 @@ class TextGrabberApp(tk.Tk):
             try:
                 self.pdf_doc = PdfDocument(path)
                 self.pdf_page_index = 0
+                if not self._preview_visible:
+                    self._toggle_preview()
                 self._load_pdf_page()
             except Exception as exc:
-                messagebox.showerror("PDF Error", f"Gagal membuka PDF:\n{exc}")
+                messagebox.showerror("PDF Error", f"Failed to open PDF:\n{exc}")
         else:
             self._close_pdf()
             try:
@@ -1240,7 +2158,7 @@ class TextGrabberApp(tk.Tk):
                 self._set_preview_image(img, name)
                 self._run_ocr_async(img, name)
             except Exception as exc:
-                messagebox.showerror("Image Error", f"Gagal membuka gambar:\n{exc}")
+                messagebox.showerror("Image Error", f"Failed to open image:\n{exc}")
 
     def paste_clipboard_image(self) -> None:
         clip = ImageGrab.grabclipboard()
@@ -1256,10 +2174,11 @@ class TextGrabberApp(tk.Tk):
             self._set_preview_image(img, name)
             self._run_ocr_async(img, name)
         else:
-            self.status_var.set("Tidak ada gambar di clipboard.")
+            self.status_var.set("No image found in clipboard.")
 
     def _on_ctrl_v(self) -> None:
-        if self.focus_get() != self.editor:
+        focused = self.focus_get()
+        if focused not in (self.editor, self.find_entry, self.replace_entry, self.ai_prompt_entry):
             self.paste_clipboard_image()
 
     # --- PDF Handling ---
@@ -1267,7 +2186,8 @@ class TextGrabberApp(tk.Tk):
         if self.pdf_doc is not None:
             self.pdf_doc.close()
             self.pdf_doc = None
-        self.pdf_bar.pack_forget()
+        if hasattr(self, "pdf_bar") and self.pdf_bar.winfo_exists():
+            self.pdf_bar.pack_forget()
 
     def _load_pdf_page(self) -> None:
         if self.pdf_doc is None:
@@ -1292,13 +2212,13 @@ class TextGrabberApp(tk.Tk):
             return
         doc = self.pdf_doc
         lang_tag = self.lang_var.get() or None
-        self.status_var.set(f"Memproses {doc.page_count} halaman PDF secara lokal...")
+        self.status_var.set(f"Running local OCR on {doc.page_count} PDF pages...")
 
         def worker() -> None:
             chunks: list[str] = []
             try:
                 for i in range(doc.page_count):
-                    self.after(0, lambda idx=i: self.status_var.set(f"OCR halaman {idx + 1} / {doc.page_count}..."))
+                    self.after(0, lambda idx=i: self.status_var.set(f"OCR page {idx + 1} / {doc.page_count}..."))
                     page_img = doc.render_page(i, dpi=200)
                     res = run_ocr(page_img, lang_tag)
                     cleaned = clean_text(res.get("text", ""), self._current_cleanup_options())
@@ -1306,7 +2226,7 @@ class TextGrabberApp(tk.Tk):
                 combined = "\n\n".join(chunks)
                 self.after(0, lambda: self._apply_text_result(combined, os.path.basename(doc.path), "PDF All"))
             except Exception as exc:
-                self.after(0, lambda: self.status_var.set(f"PDF OCR gagal: {exc}"))
+                self.after(0, lambda: self.status_var.set(f"PDF OCR failed: {exc}"))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1314,18 +2234,21 @@ class TextGrabberApp(tk.Tk):
     def _set_preview_image(self, img: Image.Image, source_name: str) -> None:
         self.current_image = img
         self.current_source_name = source_name
-        self.source_label.config(text=f"{source_name}  •  {img.width}×{img.height}")
-        self._render_preview()
+        self.source_label.config(text=f"{source_name} · {img.width}×{img.height}")
+        if self._preview_visible:
+            self._render_preview()
 
     def _render_preview(self) -> None:
+        if not self._preview_visible:
+            return
         self.preview_canvas.delete("all")
         if self.current_image is None:
             self.preview_canvas.create_text(
-                max(100, self.preview_canvas.winfo_width() // 2),
-                max(100, self.preview_canvas.winfo_height() // 2),
-                text="Klik Grab Screen, Open File,\natau Paste gambar dari clipboard",
-                fill=FG_MUTED,
-                font=(UI_FONT, 10),
+                max(80, self.preview_canvas.winfo_width() // 2),
+                max(80, self.preview_canvas.winfo_height() // 2),
+                text="Grab Screen, Open File,\nor Paste an image",
+                fill=self.pal["fg_muted"],
+                font=(UI_FONT, 9),
                 justify="center",
             )
             return
@@ -1338,7 +2261,7 @@ class TextGrabberApp(tk.Tk):
         cw = max(1, self.preview_canvas.winfo_width())
         ch = max(1, self.preview_canvas.winfo_height())
         iw, ih = display_img.size
-        scale = min((cw - 16) / iw, (ch - 16) / ih, 1.0)
+        scale = min((cw - 12) / iw, (ch - 12) / ih, 1.0)
         nw, nh = max(1, int(iw * scale)), max(1, int(ih * scale))
         ox, oy = (cw - nw) // 2, (ch - nh) // 2
 
@@ -1355,7 +2278,7 @@ class TextGrabberApp(tk.Tk):
         if self._drag_rect:
             self.preview_canvas.delete(self._drag_rect)
         self._drag_rect = self.preview_canvas.create_rectangle(
-            event.x, event.y, event.x, event.y, outline=ACCENT, width=2
+            event.x, event.y, event.x, event.y, outline=self.pal["accent"], width=2
         )
 
     def _preview_drag(self, event: tk.Event) -> None:
@@ -1401,7 +2324,7 @@ class TextGrabberApp(tk.Tk):
             invert=self.opt_invert.get(),
             high_contrast=self.opt_contrast.get(),
         )
-        self.status_var.set(f"Menjalankan OCR lokal ({mode})...")
+        self.status_var.set(f"Running local OCR ({mode})...")
 
         def worker() -> None:
             try:
@@ -1420,6 +2343,8 @@ class TextGrabberApp(tk.Tk):
                 img,
                 data,
                 lambda selected_text: self._apply_text_result(selected_text, source, "Words"),
+                palette=self.pal,
+                dark=self.is_dark,
             )
             return
         if mode == "Table":
@@ -1434,18 +2359,31 @@ class TextGrabberApp(tk.Tk):
         self._set_editor_text(text)
         self.store.add_history(text, source, mode)
         self._refresh_history_and_snippets()
-        # Auto-copy when: auto-copy on, silent mode, or grabbed while window was hidden
+
         grabbed_while_hidden = not getattr(self, "_was_visible_before_grab", True)
         if (self.auto_copy_var.get() or self._silent_mode or grabbed_while_hidden) and text.strip():
             self._copy_text(text)
             words = len(text.split())
-            self.status_var.set(f"Teks diambil ({source}) dan disalin ke clipboard.")
-            # Show toast notification when window stays hidden
+            self.status_var.set(f"Grabbed ({source}) & copied to clipboard.")
             if self._silent_mode or grabbed_while_hidden:
-                self.tray.show_toast("Text Grabber", f"Disalin ke clipboard ({words} kata)")
+                self.tray.show_toast("Text Grabber", f"Copied to clipboard ({words} words)")
         else:
-            self.status_var.set(f"Teks diambil ({source}).")
+            self.status_var.set(f"Grabbed ({source}).")
+
         self._switch_view("table" if switch_to_table else "editor")
+
+        # Auto-answer detected questions with AI if enabled & configured
+        if (
+            not switch_to_table
+            and text.strip()
+            and is_ai_configured(self.store.settings)
+            and self.store.settings.get("ai_auto_answer", True)
+        ):
+            q_info = detect_question(text)
+            if q_info["is_question"]:
+                if not grabbed_while_hidden and not self._silent_mode:
+                    self._show_ai_panel()
+                self._run_ai_async(text, instruction="", is_auto=True)
 
     # --- Editor, Smart Quick-Actions & Presets ---
     def get_editor_text(self) -> str:
@@ -1464,50 +2402,65 @@ class TextGrabberApp(tk.Tk):
         txt = self.get_editor_text()
         chars = len(txt)
         words = len(txt.split()) if txt.strip() else 0
-        self.counts_label.config(text=f"{chars} chars  •  {words} words")
+        self.counts_label.config(text=f"{words} words · {chars} chars")
 
     def _update_smart_actions(self) -> None:
+        pal = self.pal
         for child in self.smart_bar.winfo_children():
             child.destroy()
+
         info = detect_smart_actions(self.get_editor_text())
-        actions: list[tuple[str, Any]] = []
+        q_info = info.get("question", {})
+        actions: list[tuple[str, Any, bool]] = []
+
+        if q_info.get("is_question"):
+            if is_ai_configured(self.store.settings):
+                lbl = "✦ Answer Question" if not q_info.get("has_choices") else f"✦ Answer ({len(q_info.get('choices', [])) or 'MC'} choices)"
+                actions.append((lbl, lambda: self.ask_ai_for_editor(""), True))
+            else:
+                actions.append(("✦ Question detected — Setup AI", lambda: self.open_settings("ai"), True))
+
         if info["urls"]:
             url = info["urls"][0]
-            actions.append((f"↗  Open URL ({len(info['urls'])})", lambda u=url: webbrowser.open(u)))
+            actions.append((f"↗ Open URL ({len(info['urls'])})", lambda u=url: webbrowser.open(u), False))
         if info["emails"]:
             emails_txt = "\n".join(info["emails"])
-            actions.append((f"✉  Copy Email ({len(info['emails'])})", lambda t=emails_txt: self._copy_and_notify(t, "Email disalin.")))
+            actions.append((f"✉ Copy Email ({len(info['emails'])})", lambda t=emails_txt: self._copy_and_notify(t, "Email copied."), False))
         if info["phones"]:
             phones_txt = "\n".join(info["phones"])
-            actions.append((f"☎  Copy Phone ({len(info['phones'])})", lambda t=phones_txt: self._copy_and_notify(t, "Nomor telepon disalin.")))
+            actions.append((f"☎ Copy Phone ({len(info['phones'])})", lambda t=phones_txt: self._copy_and_notify(t, "Phone copied."), False))
         if info["formatted_json"]:
             pretty = info["formatted_json"]
-            actions.append(("{ }  Format JSON", lambda p=pretty: self._set_editor_text(p)))
+            actions.append(("{ } Format JSON", lambda p=pretty: self._set_editor_text(p), False))
 
         if not actions:
             self.smart_bar.pack_forget()
             return
 
-        tk.Label(self.smart_bar, text="Quick Actions:", bg=ACCENT_SOFT, fg=ACCENT, font=(UI_FONT, 8, "bold")).pack(side="left", padx=(0, 8))
-        for label, cmd in actions:
+        for label, cmd, is_ai_cta in actions:
+            bg = pal["ai"] if is_ai_cta else pal["bg_surface"]
+            fg = "#FFFFFF" if is_ai_cta else pal["accent"]
             b = tk.Button(
                 self.smart_bar,
                 text=label,
                 command=cmd,
-                bg=BG_CARD,
-                fg=ACCENT,
-                activebackground=BG_SUBTLE,
+                bg=bg,
+                fg=fg,
+                activebackground=pal["ai_hover"] if is_ai_cta else pal["bg_subtle"],
+                activeforeground="#FFFFFF" if is_ai_cta else pal["accent"],
                 relief="flat",
                 bd=0,
-                highlightbackground=BORDER,
-                highlightthickness=1,
+                highlightbackground=pal["border"],
+                highlightthickness=0 if is_ai_cta else 1,
                 padx=10,
                 pady=3,
                 font=(UI_FONT, 8, "bold"),
                 cursor="hand2",
             )
             b.pack(side="left", padx=(0, 6))
-        self.smart_bar.pack(fill="x", before=self.editor)
+
+        target = self.tools_drawer if self.tools_drawer.winfo_manager() == "pack" else self.editor_wrap
+        self.smart_bar.pack(fill="x", before=target)
 
     def _copy_and_notify(self, text: str, msg: str) -> None:
         self._copy_text(text)
@@ -1524,10 +2477,10 @@ class TextGrabberApp(tk.Tk):
         preset = next((p for p in self.store.presets if p["name"] == name), None)
         if preset:
             self._set_editor_text(apply_preset(self.get_editor_text(), preset))
-            self.status_var.set(f"Preset '{name}' diterapkan.")
+            self.status_var.set(f"Applied preset '{name}'.")
 
     def _save_current_preset(self) -> None:
-        name = simpledialog.askstring("Save Preset", "Nama preset:", parent=self)
+        name = simpledialog.askstring("Save Preset", "Preset name:", parent=self)
         if not name:
             return
         preset = {
@@ -1542,11 +2495,11 @@ class TextGrabberApp(tk.Tk):
         self.store.add_preset(preset)
         self._refresh_presets_combo()
         self.preset_var.set(preset["name"])
-        self.status_var.set(f"Preset '{preset['name']}' tersimpan.")
+        self.status_var.set(f"Saved preset '{preset['name']}'.")
 
     def apply_cleanup_now(self) -> None:
         self._set_editor_text(clean_text(self.get_editor_text(), self._current_cleanup_options()))
-        self.status_var.set("Cleanup diterapkan.")
+        self.status_var.set("Cleanup applied.")
 
     def _run_find_replace(self) -> None:
         try:
@@ -1557,7 +2510,7 @@ class TextGrabberApp(tk.Tk):
                 use_regex=self.regex_var.get(),
             )
             self._set_editor_text(new_text)
-            self.status_var.set(f"Mengganti {count} kecocokan.")
+            self.status_var.set(f"Replaced {count} matches.")
         except Exception as exc:
             messagebox.showerror("Find & Replace", str(exc))
 
@@ -1570,7 +2523,7 @@ class TextGrabberApp(tk.Tk):
         txt = self.get_editor_text()
         if txt:
             self._copy_text(txt)
-            self.status_var.set("Disalin ke clipboard.")
+            self.status_var.set("Copied to clipboard.")
 
     def save_editor_txt(self) -> None:
         path = filedialog.asksaveasfilename(defaultextension=".txt", filetypes=[("Text Files", "*.txt")])
@@ -1578,18 +2531,18 @@ class TextGrabberApp(tk.Tk):
             return
         with open(path, "w", encoding="utf-8") as f:
             f.write(self.get_editor_text())
-        self.status_var.set(f"Disimpan: {os.path.basename(path)}.")
+        self.status_var.set(f"Saved: {os.path.basename(path)}.")
 
     def save_editor_as_snippet(self) -> None:
         txt = self.get_editor_text().strip()
         if not txt:
-            messagebox.showinfo("Save Snippet", "Editor masih kosong.")
+            messagebox.showinfo("Save Snippet", "Editor is empty.")
             return
-        title = simpledialog.askstring("Save Snippet", "Judul snippet:", parent=self)
+        title = simpledialog.askstring("Save Snippet", "Snippet title:", parent=self)
         if title is not None:
             self.store.add_snippet(title, txt)
             self._refresh_history_and_snippets()
-            self.status_var.set("Snippet tersimpan.")
+            self.status_var.set("Snippet saved.")
 
     # --- Data Engineer Tools ---
     def format_editor_sql_in(self) -> None:
@@ -1599,7 +2552,7 @@ class TextGrabberApp(tk.Tk):
         sql_in = text_to_sql_in(txt)
         self._set_editor_text(sql_in)
         self._copy_text(sql_in)
-        self.status_var.set("Diformat sebagai SQL IN (...) dan disalin ke clipboard.")
+        self.status_var.set("Formatted as SQL IN (...) and copied.")
 
     def parse_editor_to_table(self) -> None:
         txt = self.get_editor_text()
@@ -1612,50 +2565,50 @@ class TextGrabberApp(tk.Tk):
         if not rows:
             rows = parse_text_to_table(txt)
         if not rows:
-            self.status_var.set("Tidak ada data tabel yang bisa diparse.")
+            self.status_var.set("No tabular data detected.")
             return
         self._load_table(rows)
         self._switch_view("table")
-        self.status_var.set(f"Berhasil parse {len(rows)} baris ke Table.")
+        self.status_var.set(f"Parsed {len(rows)} rows into Table.")
 
     def copy_table_sql(self) -> None:
         if self.table_data:
             self._copy_text(table_to_sql_cte(self.table_data))
-            self.status_var.set("Tabel disalin sebagai SQL CTE.")
+            self.status_var.set("Copied table as SQL CTE.")
 
     def copy_table_ddl(self) -> None:
         if self.table_data:
             self._copy_text(table_to_create_table_ddl(self.table_data))
-            self.status_var.set("Tabel disalin sebagai CREATE TABLE DDL.")
+            self.status_var.set("Copied table as CREATE TABLE DDL.")
 
     def copy_table_pandas(self) -> None:
         if self.table_data:
             self._copy_text(table_to_pandas_code(self.table_data))
-            self.status_var.set("Tabel disalin sebagai Pandas DataFrame.")
+            self.status_var.set("Copied table as Pandas DataFrame.")
 
     def copy_table_polars(self) -> None:
         if self.table_data:
             self._copy_text(table_to_polars_code(self.table_data))
-            self.status_var.set("Tabel disalin sebagai Polars DataFrame.")
+            self.status_var.set("Copied table as Polars DataFrame.")
 
     def copy_table_json(self) -> None:
         if self.table_data:
             self._copy_text(table_to_json_records(self.table_data))
-            self.status_var.set("Tabel disalin sebagai JSON Records.")
+            self.status_var.set("Copied table as JSON Records.")
 
     def copy_table_markdown(self) -> None:
         if self.table_data:
             self._copy_text(table_to_markdown(self.table_data))
-            self.status_var.set("Tabel disalin sebagai Markdown Table.")
+            self.status_var.set("Copied table as Markdown Table.")
 
     # --- Spreadsheet / Table Editor ---
     def parse_last_ocr_as_table(self) -> None:
         if not self.current_ocr_data:
-            self.status_var.set("Ambil gambar atau PDF terlebih dahulu.")
+            self.status_var.set("Grab or open an image/PDF first.")
             return
         self._load_table(ocr_to_table(self.current_ocr_data))
         self._switch_view("table")
-        self.status_var.set("OCR dikonversi menjadi tabel.")
+        self.status_var.set("Converted OCR output into table.")
 
     def _load_table(self, rows: list[list[str]]) -> None:
         self.table_data = [list(r) for r in rows] if rows else [[""]]
@@ -1684,7 +2637,16 @@ class TextGrabberApp(tk.Tk):
         if not bbox:
             return
         x, y, w, h = bbox
-        entry = tk.Entry(self.table_tree, bg=BG_CARD, fg=FG_PRIMARY, insertbackground=ACCENT, relief="flat", highlightbackground=ACCENT, highlightthickness=1)
+        pal = self.pal
+        entry = tk.Entry(
+            self.table_tree,
+            bg=pal["bg_input"],
+            fg=pal["fg_primary"],
+            insertbackground=pal["accent"],
+            relief="flat",
+            highlightbackground=pal["accent"],
+            highlightthickness=1,
+        )
         entry.place(x=x, y=y, width=w, height=h)
         entry.insert(0, self.table_data[row_idx][col_idx])
         entry.select_range(0, "end")
@@ -1725,7 +2687,7 @@ class TextGrabberApp(tk.Tk):
     def copy_table_tsv(self) -> None:
         if self.table_data:
             self._copy_text(table_to_tsv(self.table_data))
-            self.status_var.set("Tabel disalin sebagai TSV.")
+            self.status_var.set("Copied table as TSV.")
 
     def export_table_csv(self) -> None:
         if not self.table_data:
@@ -1735,31 +2697,41 @@ class TextGrabberApp(tk.Tk):
             return
         with open(path, "w", encoding="utf-8", newline="") as f:
             f.write(table_to_csv(self.table_data))
-        self.status_var.set(f"Diekspor ke {os.path.basename(path)}.")
+        self.status_var.set(f"Exported to {os.path.basename(path)}.")
 
     # --- History & Snippets ---
     def _refresh_history_and_snippets(self) -> None:
-        self.summary_label.config(text=f"◫  {len(self.store.history)} tersimpan")
+        query = self.history_filter_var.get().strip().lower()
+        self._nav_buttons["history"].config(text=f"History · {len(self.store.history)}")
+
+        self._filtered_history: list[dict[str, str]] = [
+            item for item in self.store.history if not query or query in item["text"].lower() or query in item["source"].lower()
+        ]
         self.history_list.delete(0, "end")
-        for item in self.store.history:
-            preview = item["text"].replace("\n", " ")[:75]
+        for item in self._filtered_history:
+            preview = item["text"].replace("\n", " ")[:78]
             self.history_list.insert("end", f"[{item['timestamp']}] {preview}")
 
+        self._filtered_snippets: list[tuple[int, dict[str, str]]] = [
+            (idx, snip)
+            for idx, snip in enumerate(self.store.snippets)
+            if not query or query in snip["title"].lower() or query in snip["text"].lower()
+        ]
         self.snippet_list.delete(0, "end")
-        for snip in self.store.snippets:
-            preview = snip["text"].replace("\n", " ")[:75]
+        for _idx, snip in self._filtered_snippets:
+            preview = snip["text"].replace("\n", " ")[:78]
             self.snippet_list.insert("end", f"{snip['title']} — {preview}")
 
     def _on_history_select(self, _e: Any) -> None:
         sel = self.history_list.curselection()
-        if sel:
-            self._set_editor_text(self.store.history[sel[0]]["text"])
+        if sel and sel[0] < len(self._filtered_history):
+            self._set_editor_text(self._filtered_history[sel[0]]["text"])
 
     def _on_history_double_click(self, _e: Any) -> None:
         sel = self.history_list.curselection()
-        if sel:
-            self._copy_text(self.store.history[sel[0]]["text"])
-            self.status_var.set("Item history disalin.")
+        if sel and sel[0] < len(self._filtered_history):
+            self._copy_text(self._filtered_history[sel[0]]["text"])
+            self.status_var.set("History item copied.")
 
     def _clear_history(self) -> None:
         self.store.clear_history()
@@ -1767,19 +2739,20 @@ class TextGrabberApp(tk.Tk):
 
     def _on_snippet_select(self, _e: Any) -> None:
         sel = self.snippet_list.curselection()
-        if sel:
-            self._set_editor_text(self.store.snippets[sel[0]]["text"])
+        if sel and sel[0] < len(self._filtered_snippets):
+            self._set_editor_text(self._filtered_snippets[sel[0]][1]["text"])
 
     def _on_snippet_double_click(self, _e: Any) -> None:
         sel = self.snippet_list.curselection()
-        if sel:
-            self._copy_text(self.store.snippets[sel[0]]["text"])
-            self.status_var.set("Snippet disalin.")
+        if sel and sel[0] < len(self._filtered_snippets):
+            self._copy_text(self._filtered_snippets[sel[0]][1]["text"])
+            self.status_var.set("Snippet copied.")
 
     def _delete_snippet(self) -> None:
         sel = self.snippet_list.curselection()
-        if sel:
-            self.store.delete_snippet(sel[0])
+        if sel and sel[0] < len(self._filtered_snippets):
+            orig_idx = self._filtered_snippets[sel[0]][0]
+            self.store.delete_snippet(orig_idx)
             self._refresh_history_and_snippets()
 
 
